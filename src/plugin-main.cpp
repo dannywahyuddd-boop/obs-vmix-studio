@@ -27,12 +27,14 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLayout>
 #include <QLineEdit>
 #include <QList>
 #include <QMainWindow>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPaintEngine>
@@ -40,6 +42,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScrollArea>
+#include <QSettings>
 #include <QShowEvent>
 #include <QSlider>
 #include <QString>
@@ -50,6 +53,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -65,6 +69,22 @@ constexpr uint32_t FTB_CHANNEL = 25;
 constexpr int CARD_WIDTHS[3] = {168, 208, 256};
 constexpr int PREVIEW_HEIGHTS[3] = {94, 117, 144};
 constexpr int DURATION_PRESETS[3] = {300, 500, 1000};
+
+struct HotkeySpec {
+	const char *id;
+	const char *label;
+};
+
+constexpr std::array<HotkeySpec, 8> HOTKEY_SPECS = {{
+	{"vmix_ui_ftb", "vMix: FTB (Fade to Black)"},
+	{"vmix_ui_cut", "vMix: Cut (Preview -> Program)"},
+	{"vmix_ui_fade", "vMix: Fade (Preview -> Program)"},
+	{"vmix_ui_wipe", "vMix: Wipe (Preview -> Program)"},
+	{"vmix_ui_overlay_1", "vMix: Overlay 1 (Preview On / Off)"},
+	{"vmix_ui_overlay_2", "vMix: Overlay 2 (Preview On / Off)"},
+	{"vmix_ui_overlay_3", "vMix: Overlay 3 (Preview On / Off)"},
+	{"vmix_ui_overlay_4", "vMix: Overlay 4 (Preview On / Off)"},
+}};
 
 class VmixPreviewWidget : public QWidget {
 public:
@@ -293,6 +313,9 @@ std::vector<CardEntry> g_cards;
 
 std::array<obs_source_t *, 4> g_overlay_transitions = {nullptr, nullptr, nullptr, nullptr};
 std::array<std::string, 4> g_overlay_scenes;
+std::array<obs_hotkey_id, 8> g_hotkeys = {
+	OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID,
+	OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID};
 
 obs_source_t *g_ftb_transition = nullptr;
 obs_source_t *g_ftb_black = nullptr;
@@ -304,10 +327,12 @@ int g_size_mode = 1;
 int g_last_cols = 0;
 
 void update_card_states();
+void rebuild_input_grid();
 void reflow_input_grid(bool force = false);
 void toggle_overlay_slot(size_t slot, const std::string &scene_name);
 void toggle_ftb();
 void trigger_obs_transition(const char *transition_id, const char *fallback_id = nullptr);
+std::string make_unique_source_name(const std::string &base);
 
 bool layout_contains_widget(QLayout *layout, QWidget *target)
 {
@@ -358,9 +383,9 @@ void update_duration_buttons()
 		bool selected = (current_ms == DURATION_PRESETS[i]);
 		g_dur_btns[i]->setStyleSheet(
 			selected ? "QPushButton { background-color: #2563eb; color: #ffffff; border: 1px solid #60a5fa;"
-				   " border-radius: 2px; padding: 2px 0px; font-size: 10px; font-weight: 700; }"
+				   " border-radius: 2px; padding: 2px 0px; font-size: 9px; font-weight: 700; }"
 				 : "QPushButton { background-color: #1e2631; color: #cbd5e1; border: 1px solid #334155;"
-				   " border-radius: 2px; padding: 2px 0px; font-size: 10px; font-weight: 700; }"
+				   " border-radius: 2px; padding: 2px 0px; font-size: 9px; font-weight: 700; }"
 				   "QPushButton:hover { background-color: #334155; }");
 	}
 }
@@ -369,19 +394,19 @@ QWidget *create_center_transition_panel(QWidget *parent)
 {
 	auto *container = new QWidget(parent);
 	container->setObjectName("vmixCenterTransitionPanel");
-	container->setFixedWidth(128);
+	container->setFixedWidth(142);
 	container->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
 	container->setStyleSheet(
 		"QWidget#vmixCenterTransitionPanel { background-color: #131820;"
 		" border-left: 1px solid #2b3544; border-right: 1px solid #2b3544; }");
 
 	auto *outer = new QVBoxLayout(container);
-	outer->setContentsMargins(5, 6, 5, 6);
+	outer->setContentsMargins(6, 6, 6, 6);
 	outer->setSpacing(5);
 
 	auto *mid_row = new QHBoxLayout();
 	mid_row->setContentsMargins(0, 0, 0, 0);
-	mid_row->setSpacing(5);
+	mid_row->setSpacing(6);
 
 	auto *btn_col = new QVBoxLayout();
 	btn_col->setContentsMargins(0, 0, 0, 0);
@@ -424,7 +449,7 @@ QWidget *create_center_transition_panel(QWidget *parent)
 
 	auto *tbar_col = new QVBoxLayout();
 	tbar_col->setContentsMargins(0, 0, 0, 0);
-	tbar_col->setSpacing(2);
+	tbar_col->setSpacing(3);
 
 	auto *tbar_lbl = new QLabel("T-BAR", container);
 	tbar_lbl->setObjectName("vmix_tbar_label");
@@ -437,16 +462,19 @@ QWidget *create_center_transition_panel(QWidget *parent)
 	tbar->setValue(0);
 	tbar->setInvertedAppearance(true);
 	tbar->setMinimumHeight(110);
-	tbar->setFixedWidth(34);
+	tbar->setFixedWidth(36);
 	tbar->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
 	tbar->setToolTip("Tarik ke bawah untuk transisi manual");
 	tbar->setStyleSheet(
+		"QSlider { background: transparent; }"
 		"QSlider::groove:vertical { background: #090c10; border: 1px solid #334155;"
 		" width: 8px; border-radius: 4px; }"
+		"QSlider::sub-page:vertical { background: #1e293b; border-radius: 4px; }"
+		"QSlider::add-page:vertical { background: #090c10; border-radius: 4px; }"
 		"QSlider::handle:vertical { background: #cbd5e1; border: 2px solid #475569;"
-		" height: 16px; width: 28px; margin: 0 -11px; border-radius: 3px; }"
+		" height: 16px; width: 30px; margin: 0 -12px; border-radius: 3px; }"
 		"QSlider::handle:vertical:hover { background: #f8fafc; }"
-		"QSlider::handle:vertical:pressed { background: #3b82f6; border-color: #93c5fd; }");
+		"QSlider::handle:vertical:pressed { background: #94a3b8; border-color: #e2e8f0; }");
 
 	QObject::connect(tbar, &QSlider::sliderPressed, []() {
 		if (!obs_frontend_preview_program_mode_active()) {
@@ -805,6 +833,38 @@ void toggle_overlay_slot(size_t slot, const std::string &scene_name)
 	}
 }
 
+void toggle_overlay_slot_from_preview(size_t slot)
+{
+	if (slot >= 4 || g_shutting_down)
+		return;
+
+	if (!g_overlay_scenes[slot].empty()) {
+		toggle_overlay_slot(slot, "");
+		return;
+	}
+
+	std::string target_name;
+	if (obs_frontend_preview_program_mode_active()) {
+		if (obs_source_t *prev = obs_frontend_get_current_preview_scene()) {
+			const char *n = obs_source_get_name(prev);
+			if (n)
+				target_name = n;
+			obs_source_release(prev);
+		}
+	}
+	if (target_name.empty()) {
+		if (obs_source_t *prog = obs_frontend_get_current_scene()) {
+			const char *n = obs_source_get_name(prog);
+			if (n)
+				target_name = n;
+			obs_source_release(prog);
+		}
+	}
+	if (!target_name.empty()) {
+		toggle_overlay_slot(slot, target_name);
+	}
+}
+
 void toggle_ftb()
 {
 	if (g_shutting_down)
@@ -1013,6 +1073,87 @@ void open_add_input_menu()
 	menu.exec(QCursor::pos());
 }
 
+void rename_scene_dialog(const std::string &scene_name)
+{
+	auto *main_win = static_cast<QWidget *>(obs_frontend_get_main_window());
+	bool ok = false;
+	QString new_qname = QInputDialog::getText(
+		main_win, "Rename Scene", "Nama baru untuk Scene:", QLineEdit::Normal,
+		QString::fromUtf8(scene_name.c_str()), &ok);
+	new_qname = new_qname.trimmed();
+	if (!ok || new_qname.isEmpty())
+		return;
+
+	std::string new_name = new_qname.toUtf8().constData();
+	if (new_name == scene_name)
+		return;
+
+	if (obs_source_t *exists = obs_get_source_by_name(new_name.c_str())) {
+		obs_source_release(exists);
+		QMessageBox::warning(main_win, "Nama Sudah Dipakai",
+				     "Scene atau Source dengan nama tersebut sudah ada.");
+		return;
+	}
+
+	if (obs_source_t *src = obs_get_source_by_name(scene_name.c_str())) {
+		obs_source_set_name(src, new_name.c_str());
+		obs_source_release(src);
+		for (size_t s = 0; s < 4; ++s) {
+			if (g_overlay_scenes[s] == scene_name) {
+				g_overlay_scenes[s] = new_name;
+			}
+		}
+		rebuild_input_grid();
+	}
+}
+
+void duplicate_scene_action(const std::string &scene_name)
+{
+	if (obs_source_t *src = obs_get_source_by_name(scene_name.c_str())) {
+		if (obs_scene_t *sc = obs_scene_from_source(src)) {
+			std::string dup_name = make_unique_source_name(scene_name + " Copy");
+			if (obs_scene_t *dup = obs_scene_duplicate(sc, dup_name.c_str(), OBS_SCENE_DUP_REFS)) {
+				obs_scene_release(dup);
+			}
+		}
+		obs_source_release(src);
+	}
+}
+
+void delete_scene_dialog(const std::string &scene_name)
+{
+	auto *main_win = static_cast<QWidget *>(obs_frontend_get_main_window());
+
+	obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+	size_t count = scenes.sources.num;
+	obs_frontend_source_list_free(&scenes);
+
+	if (count <= 1) {
+		QMessageBox::warning(main_win, "Tidak Bisa Dihapus",
+				     "OBS membutuhkan minimal 1 Scene yang tersisa.");
+		return;
+	}
+
+	auto reply = QMessageBox::question(
+		main_win, "Hapus Scene",
+		QString("Hapus Scene \"%1\" dari OBS?").arg(QString::fromUtf8(scene_name.c_str())),
+		QMessageBox::Yes | QMessageBox::No);
+	if (reply != QMessageBox::Yes)
+		return;
+
+	for (size_t s = 0; s < 4; ++s) {
+		if (g_overlay_scenes[s] == scene_name) {
+			toggle_overlay_slot(s, "");
+		}
+	}
+
+	if (obs_source_t *src = obs_get_source_by_name(scene_name.c_str())) {
+		obs_source_remove(src);
+		obs_source_release(src);
+	}
+}
+
 void open_card_settings_menu(const std::string &scene_name)
 {
 	QMenu menu;
@@ -1026,6 +1167,21 @@ void open_card_settings_menu(const std::string &scene_name)
 			obs_frontend_open_source_filters(src);
 			obs_source_release(src);
 		}
+	});
+
+	QAction *act_rename = menu.addAction("Rename Scene...");
+	QObject::connect(act_rename, &QAction::triggered, [scene_name]() {
+		rename_scene_dialog(scene_name);
+	});
+
+	QAction *act_dup = menu.addAction("Duplicate Scene");
+	QObject::connect(act_dup, &QAction::triggered, [scene_name]() {
+		duplicate_scene_action(scene_name);
+	});
+
+	QAction *act_del = menu.addAction("Hapus Scene...");
+	QObject::connect(act_del, &QAction::triggered, [scene_name]() {
+		delete_scene_dialog(scene_name);
 	});
 
 	menu.addSeparator();
@@ -1080,6 +1236,74 @@ void open_card_settings_menu(const std::string &scene_name)
 	}
 
 	menu.exec(QCursor::pos());
+}
+
+void handle_hotkey_action(int action_id)
+{
+	if (g_shutting_down)
+		return;
+
+	switch (action_id) {
+	case 0:
+		toggle_ftb();
+		break;
+	case 1:
+		trigger_obs_transition("cut_transition");
+		break;
+	case 2:
+		trigger_obs_transition("fade_transition");
+		break;
+	case 3:
+		trigger_obs_transition("wipe_transition", "swipe_transition");
+		break;
+	case 4:
+	case 5:
+	case 6:
+	case 7:
+		toggle_overlay_slot_from_preview(static_cast<size_t>(action_id - 4));
+		break;
+	default:
+		break;
+	}
+}
+
+void on_hotkey_triggered(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	(void)id;
+	(void)hotkey;
+	if (!pressed || g_shutting_down || !g_grid_content)
+		return;
+
+	int action_id = static_cast<int>(reinterpret_cast<intptr_t>(data));
+	QPointer<QWidget> target = g_grid_content;
+	QMetaObject::invokeMethod(
+		target,
+		[action_id]() { handle_hotkey_action(action_id); },
+		Qt::QueuedConnection);
+}
+
+void on_save_callback(obs_data_t *save_data, bool saving, void *private_data)
+{
+	(void)private_data;
+	if (!save_data)
+		return;
+
+	for (size_t i = 0; i < HOTKEY_SPECS.size(); ++i) {
+		if (g_hotkeys[i] == OBS_INVALID_HOTKEY_ID)
+			continue;
+
+		if (saving) {
+			obs_data_array_t *arr = obs_hotkey_save(g_hotkeys[i]);
+			obs_data_set_array(save_data, HOTKEY_SPECS[i].id, arr);
+			obs_data_array_release(arr);
+		} else {
+			obs_data_array_t *arr = obs_data_get_array(save_data, HOTKEY_SPECS[i].id);
+			if (arr) {
+				obs_hotkey_load(g_hotkeys[i], arr);
+				obs_data_array_release(arr);
+			}
+		}
+	}
 }
 
 void update_card_states()
@@ -1370,7 +1594,7 @@ void rebuild_input_grid()
 		}
 
 		auto *btn_gear = new QPushButton(QString::fromUtf8("\xE2\x9A\x99"), card);
-		btn_gear->setToolTip("Buka Properties, Filters, dan daftar Source OBS");
+		btn_gear->setToolTip("Kelola Scene (Rename, Duplicate, Hapus) dan Source OBS");
 		btn_gear->setMaximumWidth(26);
 		btn_gear->setStyleSheet(mini_btn_style);
 		QObject::connect(btn_gear, &QPushButton::clicked, [scene_name]() {
@@ -1443,10 +1667,12 @@ QWidget *create_input_grid_dock()
 	for (size_t i = 0; i < 3; ++i) {
 		auto *sbtn = new QPushButton(size_labels[i], top_bar);
 		sbtn->setMaximumWidth(28);
-		sbtn->setToolTip("Ubah ukuran kartu preview 16:9");
+		sbtn->setToolTip("Ubah dan simpan ukuran kartu preview 16:9");
 		int mode = static_cast<int>(i);
 		QObject::connect(sbtn, &QPushButton::clicked, [mode]() {
 			g_size_mode = mode;
+			QSettings settings("MultimaxxProduction", "OBSvMixUI");
+			settings.setValue("card_size_mode", g_size_mode);
 			update_toolbar_buttons();
 			reflow_input_grid(true);
 		});
@@ -1700,6 +1926,18 @@ bool obs_module_load(void)
 {
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 
+	QSettings settings("MultimaxxProduction", "OBSvMixUI");
+	g_size_mode = std::clamp(settings.value("card_size_mode", 1).toInt(), 0, 2);
+
+	for (size_t i = 0; i < HOTKEY_SPECS.size(); ++i) {
+		g_hotkeys[i] = obs_hotkey_register_frontend(
+			HOTKEY_SPECS[i].id,
+			HOTKEY_SPECS[i].label,
+			on_hotkey_triggered,
+			reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+	}
+
+	obs_frontend_add_save_callback(on_save_callback, nullptr);
 	obs_frontend_add_dock_by_id("vmix_input_grid_dock", "vMix Inputs", create_input_grid_dock());
 	obs_frontend_add_event_callback(on_frontend_event, nullptr);
 
@@ -1709,6 +1947,13 @@ bool obs_module_load(void)
 void obs_module_unload(void)
 {
 	obs_frontend_remove_event_callback(on_frontend_event, nullptr);
+	obs_frontend_remove_save_callback(on_save_callback, nullptr);
+	for (size_t i = 0; i < g_hotkeys.size(); ++i) {
+		if (g_hotkeys[i] != OBS_INVALID_HOTKEY_ID) {
+			obs_hotkey_unregister(g_hotkeys[i]);
+			g_hotkeys[i] = OBS_INVALID_HOTKEY_ID;
+		}
+	}
 	cleanup_overlays_and_ftb();
 	obs_log(LOG_INFO, "plugin unloaded");
 }
