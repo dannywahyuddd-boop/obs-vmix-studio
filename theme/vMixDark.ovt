@@ -1,0 +1,40 @@
+@OBSThemeMeta {
+    name: 'vMix Dark Studio';
+    id: 'com.multimaxx.vmix_dark';
+    extends: 'com.obsproject.Yami';
+    author: 'Multimaxx Production';
+    dark: 'true';
+}
+
+@OBSThemeVars {
+    --vmix_bg_dark: #0f1318;
+    --vmix_bg_panel: #161b22;
+    --vmix_bg_card: #1d242e;
+    --vmix_border: #2b3544;
+    --vmix_preview_orange: #d97706;
+    --vmix_program_green: #16a34a;
+    --vmix_accent_blue: #2563eb;
+    --vmix_danger_red: #dc2626;
+
+    --bg_window: var(--vmix_bg_dark);
+    --bg_base: var(--vmix_bg_panel);
+    --bg_surface: var(--vmix_bg_card);
+    --border_color: var(--vmix_border);
+    --primary: var(--vmix_accent_blue);
+}
+
+QMainWindow {
+    background-color: var(--vmix_bg_dark);
+}
+
+QDockWidget::title {
+    background-color: #1a222d;
+    border-bottom: 1px solid var(--vmix_border);
+    padding: 3px 8px;
+    font-weight: 700;
+}
+
+QStatusBar {
+    background-color: #0b0f14;
+    border-top: 1px solid var(--vmix_border);
+}
