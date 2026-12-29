@@ -121,21 +121,21 @@ jobs:
           {
             echo "## OBS vMix Studio UI (${GITHUB_REF_NAME})"
             echo ""
-            echo "Plugin antarmuka ala vMix untuk OBS Studio 33+ (Windows 64-bit) lengkap dengan tema **vMix Dark Studio**."
+            echo 'Plugin antarmuka ala vMix untuk OBS Studio 33+ (Windows 64-bit) lengkap dengan tema **vMix Dark Studio**.'
             echo ""
-            echo "### Fitur Utama"
-            echo "- Panel transisi tengah menggantikan panel bawaan OBS (**Quick Play, Cut, Fade, Wipe, FTB, T-Bar vertikal, durasi 300ms/500ms/1s, Overlay 1–4, jam digital**)"
-            echo "- Grid kartu input live preview GPU (`obs_display`) responsif ukuran **S / M / L** dengan pencarian & filter"
-            echo "- Mode **Minimize ke Title** (`−` / `+`, `Min All`, `Max All`) dengan tumpuk vertikal otomatis dan klik kanan menu cepat"
-            echo "- **Drag & Drop** urutan kartu tersimpan otomatis + dock `vMix Inputs` tetap bisa digeser saat `Lock Docks` aktif"
-            echo "- **32 Hotkey Native OBS** (FTB, Cut, Fade, Wipe, Overlay 1–4, serta **Input 1–12 langsung ke Program** via Cut / Quick Play)"
+            echo '### Fitur Utama'
+            echo '- Panel transisi tengah menggantikan panel bawaan OBS (**Quick Play, Cut, Fade, Wipe, FTB, T-Bar vertikal, durasi 300ms/500ms/1s, Overlay 1–4, jam digital**)'
+            echo '- Grid kartu input live preview GPU (`obs_display`) responsif ukuran **S / M / L** dengan pencarian & filter'
+            echo '- Mode **Minimize ke Title** (`−` / `+`, `Min All`, `Max All`) dengan tumpuk vertikal otomatis dan klik kanan menu cepat'
+            echo '- **Drag & Drop** urutan kartu tersimpan otomatis + dock `vMix Inputs` tetap bisa digeser saat `Lock Docks` aktif'
+            echo '- **32 Hotkey Native OBS** (FTB, Cut, Fade, Wipe, Overlay 1–4, serta **Input 1–12 langsung ke Program** via Cut / Quick Play)'
             echo ""
-            echo "### Cara Instalasi (Windows x64)"
-            echo "1. Tutup OBS Studio terlebih dahulu."
-            echo "2. Unduh dan jalankan **\`OBS-vMix-Studio-Setup-1.0.0-x64.exe\`** di bawah ini."
-            echo "3. Buka OBS Studio, lalu pilih tema **vMix Dark Studio** di **Settings → Appearance → Theme**."
+            echo '### Cara Instalasi (Windows x64)'
+            echo '1. Tutup OBS Studio terlebih dahulu.'
+            echo '2. Unduh dan jalankan **`OBS-vMix-Studio-Setup-1.0.0-x64.exe`** di bawah ini.'
+            echo '3. Buka OBS Studio, lalu pilih tema **vMix Dark Studio** di **Settings → Appearance → Theme**.'
             echo ""
-            echo "### SHA-256 Checksums"
+            echo '### SHA-256 Checksums'
             echo '```text'
             for file in release-files/*; do
               if [[ -f "${file}" ]]; then
