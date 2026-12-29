@@ -16,13 +16,17 @@ You should have received a copy of the GNU General Public License along
 with this program. If not, see <https://www.gnu.org/licenses/>
 */
 
+#include "title-editor.hpp"
+
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <graphics/graphics.h>
 #include <plugin-support.h>
 
+#include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
+#include <QComboBox>
 #include <QCursor>
 #include <QDockWidget>
 #include <QDrag>
@@ -92,7 +96,7 @@ constexpr std::array<HotkeySpec, BASE_HOTKEY_COUNT + (MAX_INPUT_HOTKEYS * 2)> HO
 	{"vmix_ui_ftb", "vMix: FTB (Fade to Black)"},
 	{"vmix_ui_cut", "vMix: Cut (Preview -> Program)"},
 	{"vmix_ui_fade", "vMix: Fade (Preview -> Program)"},
-	{"vmix_ui_wipe", "vMix: Wipe (Preview -> Program)"},
+	{"vmix_ui_wipe", "vMix: Merge (Preview -> Program)"},
 	{"vmix_ui_overlay_1", "vMix: Overlay 1 (Preview On / Off)"},
 	{"vmix_ui_overlay_2", "vMix: Overlay 2 (Preview On / Off)"},
 	{"vmix_ui_overlay_3", "vMix: Overlay 3 (Preview On / Off)"},
@@ -463,6 +467,7 @@ std::array<QPointer<QPushButton>, 3> g_size_btns;
 std::array<QPointer<QPushButton>, 3> g_dur_btns;
 
 QPointer<QWidget> g_center_transition_panel;
+QPointer<QComboBox> g_transition_combo;
 QPointer<QPushButton> g_ftb_btn;
 QPointer<QPushButton> g_stream_btn;
 QPointer<QPushButton> g_record_btn;
@@ -494,6 +499,10 @@ void reflow_input_grid(bool force = false);
 void toggle_overlay_slot(size_t slot, const std::string &scene_name);
 void toggle_ftb();
 void trigger_obs_transition(const char *transition_id, const char *fallback_id = nullptr);
+void trigger_merge_transition();
+void refresh_transition_combo();
+bool select_transition_by_name(const std::string &name);
+void open_add_transition_menu();
 std::string make_unique_source_name(const std::string &base);
 
 void save_minimized_scenes()
@@ -717,11 +726,89 @@ void update_duration_buttons()
 	}
 }
 
+void refresh_transition_combo()
+{
+	if (!g_transition_combo || g_shutting_down)
+		return;
+
+	std::string current_name;
+	if (obs_source_t *cur = obs_frontend_get_current_transition()) {
+		if (const char *n = obs_source_get_name(cur)) {
+			current_name = n;
+		}
+		obs_source_release(cur);
+	}
+
+	obs_frontend_source_list transitions = {};
+	obs_frontend_get_transitions(&transitions);
+
+	g_transition_combo->blockSignals(true);
+	g_transition_combo->clear();
+
+	int active_idx = -1;
+	for (size_t i = 0; i < transitions.sources.num; ++i) {
+		obs_source_t *src = transitions.sources.array[i];
+		const char *n = obs_source_get_name(src);
+		if (!n || n[0] == '\0')
+			continue;
+		QString qname = QString::fromUtf8(n);
+		g_transition_combo->addItem(qname, qname);
+		if (current_name == n) {
+			active_idx = g_transition_combo->count() - 1;
+		}
+	}
+
+	if (active_idx >= 0) {
+		g_transition_combo->setCurrentIndex(active_idx);
+		g_transition_combo->setToolTip(
+			QString("Transisi aktif: %1 (berlaku untuk T-Bar & pilihan dropdown)")
+				.arg(QString::fromUtf8(current_name.c_str())));
+	} else {
+		g_transition_combo->setToolTip("Pilih transisi aktif OBS");
+	}
+
+	g_transition_combo->blockSignals(false);
+	obs_frontend_source_list_free(&transitions);
+}
+
+void open_add_transition_menu()
+{
+	auto *main_win = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	if (!main_win)
+		return;
+
+	if (auto *add_btn = main_win->findChild<QAbstractButton *>("transitionAdd"); add_btn && add_btn->isEnabled()) {
+		add_btn->click();
+		return;
+	}
+
+	QDockWidget *tr_dock = main_win->findChild<QDockWidget *>("transitionsDock");
+	if (!tr_dock) {
+		const QList<QDockWidget *> docks = main_win->findChildren<QDockWidget *>();
+		for (QDockWidget *dw : docks) {
+			if (dw && dw->windowTitle().contains("Transition", Qt::CaseInsensitive) &&
+			    dw->objectName() != "vmix_transition_dock") {
+				tr_dock = dw;
+				break;
+			}
+		}
+	}
+	if (tr_dock) {
+		tr_dock->show();
+		tr_dock->raise();
+		return;
+	}
+
+	QMessageBox::information(
+		main_win, "Tambah Transisi",
+		"Buka menu Docks -> Scene Transitions di OBS untuk menambahkan transisi baru (misalnya Move).");
+}
+
 QWidget *create_center_transition_panel(QWidget *parent)
 {
 	auto *container = new QWidget(parent);
 	container->setObjectName("vmixCenterTransitionPanel");
-	container->setFixedWidth(142);
+	container->setFixedWidth(156);
 	container->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
 	container->setStyleSheet(
 		"QWidget#vmixCenterTransitionPanel { background-color: #131820;"
@@ -756,7 +843,8 @@ QWidget *create_center_transition_panel(QWidget *parent)
 	QPushButton *btn_quick = add_btn("Quick Play");
 	QPushButton *btn_cut = add_btn("Cut");
 	QPushButton *btn_fade = add_btn("Fade");
-	QPushButton *btn_wipe = add_btn("Wipe");
+	QPushButton *btn_merge = add_btn("Merge");
+	btn_merge->setToolTip("Merge via Move Transition (otomatis fallback ke Fade bila belum ada)");
 	QPushButton *btn_ftb = add_btn("FTB");
 	g_ftb_btn = btn_ftb;
 
@@ -769,8 +857,8 @@ QWidget *create_center_transition_panel(QWidget *parent)
 	QObject::connect(btn_fade, &QPushButton::clicked, []() {
 		trigger_obs_transition("fade_transition");
 	});
-	QObject::connect(btn_wipe, &QPushButton::clicked, []() {
-		trigger_obs_transition("wipe_transition", "swipe_transition");
+	QObject::connect(btn_merge, &QPushButton::clicked, []() {
+		trigger_merge_transition();
 	});
 	QObject::connect(btn_ftb, &QPushButton::clicked, []() { toggle_ftb(); });
 
@@ -822,6 +910,50 @@ QWidget *create_center_transition_panel(QWidget *parent)
 	mid_row->addLayout(btn_col, 1);
 	mid_row->addLayout(tbar_col, 0);
 	outer->addLayout(mid_row);
+
+	auto *tr_row = new QHBoxLayout();
+	tr_row->setContentsMargins(0, 0, 0, 0);
+	tr_row->setSpacing(3);
+
+	auto *tr_combo = new QComboBox(container);
+	tr_combo->setObjectName("vmix_transition_combo");
+	tr_combo->setFixedHeight(24);
+	tr_combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	tr_combo->setMinimumContentsLength(6);
+	tr_combo->setStyleSheet(
+		"QComboBox { background-color: #090c10; color: #f1f5f9; border: 1px solid #354254;"
+		" border-radius: 3px; padding: 2px 6px; font-size: 10px; font-weight: 600; }"
+		"QComboBox:hover { border-color: #60a5fa; }"
+		"QComboBox::drop-down { border: none; width: 16px; }"
+		"QComboBox QAbstractItemView { background-color: #161b22; color: #f1f5f9;"
+		" border: 1px solid #354254; selection-background-color: #2563eb; }");
+	QObject::connect(tr_combo, &QComboBox::activated, [tr_combo](int idx) {
+		if (idx < 0 || g_shutting_down)
+			return;
+		std::string selected_name = tr_combo->itemData(idx).toString().toUtf8().constData();
+		if (!selected_name.empty()) {
+			select_transition_by_name(selected_name);
+		}
+	});
+	g_transition_combo = tr_combo;
+
+	auto *btn_add_tr = new QPushButton("+", container);
+	btn_add_tr->setObjectName("vmix_add_transition_btn");
+	btn_add_tr->setFixedSize(24, 24);
+	btn_add_tr->setCursor(Qt::PointingHandCursor);
+	btn_add_tr->setToolTip("Tambah transisi baru (Move, Stinger, Luma Wipe, dll.)");
+	btn_add_tr->setStyleSheet(
+		"QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
+		" border-radius: 3px; font-size: 13px; font-weight: 700; padding: 0px; }"
+		"QPushButton:hover { background-color: #2563eb; border-color: #60a5fa; }"
+		"QPushButton:pressed { background-color: #1d4ed8; }");
+	QObject::connect(btn_add_tr, &QPushButton::clicked, []() {
+		open_add_transition_menu();
+	});
+
+	tr_row->addWidget(tr_combo, 1);
+	tr_row->addWidget(btn_add_tr, 0);
+	outer->addLayout(tr_row);
 
 	auto *dur_row = new QHBoxLayout();
 	dur_row->setSpacing(3);
@@ -880,6 +1012,7 @@ QWidget *create_center_transition_panel(QWidget *parent)
 	g_live_badge = live_badge;
 
 	update_duration_buttons();
+	refresh_transition_combo();
 	return container;
 }
 
@@ -1280,6 +1413,65 @@ bool select_transition_by_id(const char *transition_id)
 	return found;
 }
 
+bool select_transition_by_name(const std::string &name)
+{
+	bool found = false;
+	obs_frontend_source_list transitions = {};
+	obs_frontend_get_transitions(&transitions);
+
+	for (size_t i = 0; i < transitions.sources.num; ++i) {
+		obs_source_t *src = transitions.sources.array[i];
+		const char *n = obs_source_get_name(src);
+		if (n && name == n) {
+			obs_frontend_set_current_transition(src);
+			found = true;
+			break;
+		}
+	}
+
+	obs_frontend_source_list_free(&transitions);
+	return found;
+}
+
+bool select_merge_transition()
+{
+	obs_frontend_source_list transitions = {};
+	obs_frontend_get_transitions(&transitions);
+
+	obs_source_t *move_match = nullptr;
+	obs_source_t *name_match = nullptr;
+	obs_source_t *fade_match = nullptr;
+
+	for (size_t i = 0; i < transitions.sources.num; ++i) {
+		obs_source_t *src = transitions.sources.array[i];
+		const char *id = obs_source_get_id(src);
+		const char *name = obs_source_get_name(src);
+
+		if (!move_match && id && std::strcmp(id, "move_transition") == 0) {
+			move_match = src;
+		}
+		if (!name_match && name) {
+			QString qname = QString::fromUtf8(name);
+			if (qname.contains("merge", Qt::CaseInsensitive) ||
+			    qname.contains("move", Qt::CaseInsensitive)) {
+				name_match = src;
+			}
+		}
+		if (!fade_match && id && std::strcmp(id, "fade_transition") == 0) {
+			fade_match = src;
+		}
+	}
+
+	obs_source_t *chosen = move_match ? move_match : (name_match ? name_match : fade_match);
+	bool found = (chosen != nullptr);
+	if (chosen) {
+		obs_frontend_set_current_transition(chosen);
+	}
+
+	obs_frontend_source_list_free(&transitions);
+	return found;
+}
+
 void trigger_obs_transition(const char *transition_id, const char *fallback_id)
 {
 	if (!obs_frontend_preview_program_mode_active()) {
@@ -1289,6 +1481,17 @@ void trigger_obs_transition(const char *transition_id, const char *fallback_id)
 		select_transition_by_id(fallback_id);
 	}
 	obs_frontend_preview_program_trigger_transition();
+	refresh_transition_combo();
+}
+
+void trigger_merge_transition()
+{
+	if (!obs_frontend_preview_program_mode_active()) {
+		obs_frontend_set_preview_program_mode(true);
+	}
+	select_merge_transition();
+	obs_frontend_preview_program_trigger_transition();
+	refresh_transition_combo();
 }
 
 void send_scene_to_preview(const std::string &scene_name)
@@ -1381,6 +1584,13 @@ void open_add_input_menu()
 		"QMenu { background-color: #161b22; color: #e5e7eb; border: 1px solid #354254; }"
 		"QMenu::item:selected { background-color: #2563eb; }");
 
+	QAction *act_vmix_title = menu.addAction("vMix Title (GT Style)...");
+	QObject::connect(act_vmix_title, &QAction::triggered, []() {
+		vmix_title::create_title_input_dialog();
+	});
+
+	menu.addSeparator();
+
 	QAction *act_cam = menu.addAction("Camera / Capture Card (HDMI)");
 	QObject::connect(act_cam, &QAction::triggered, []() {
 		create_quick_input("KAMERA", "dshow_input");
@@ -1396,7 +1606,7 @@ void open_add_input_menu()
 		create_quick_input("LOGO", "image_source");
 	});
 
-	QAction *act_text = menu.addAction("Text / Lower Third");
+	QAction *act_text = menu.addAction("Text / Lower Third (OBS Biasa)");
 	QObject::connect(act_text, &QAction::triggered, []() {
 		create_quick_input("TITLE", "text_gdiplus_v3", "text_gdiplus_v2");
 	});
@@ -1462,6 +1672,7 @@ void rename_scene_dialog(const std::string &scene_name)
 				break;
 			}
 		}
+		vmix_title::handle_scene_renamed(scene_name, new_name);
 		rebuild_input_grid();
 	}
 }
@@ -1517,6 +1728,8 @@ void delete_scene_dialog(const std::string &scene_name)
 		save_scene_order();
 	}
 
+	vmix_title::handle_scene_deleted(scene_name);
+
 	if (obs_source_t *src = obs_get_source_by_name(scene_name.c_str())) {
 		obs_source_remove(src);
 		obs_source_release(src);
@@ -1529,6 +1742,14 @@ void open_card_settings_menu(const std::string &scene_name)
 	menu.setStyleSheet(
 		"QMenu { background-color: #161b22; color: #e5e7eb; border: 1px solid #354254; }"
 		"QMenu::item:selected { background-color: #2563eb; }");
+
+	if (vmix_title::is_title_scene(scene_name)) {
+		QAction *act_edit_title = menu.addAction("Edit Title (vMix Title Editor)...");
+		QObject::connect(act_edit_title, &QAction::triggered, [scene_name]() {
+			vmix_title::open_title_editor(scene_name);
+		});
+		menu.addSeparator();
+	}
 
 	QAction *act_qp = menu.addAction("Quick Play -> Program (Fade)");
 	QObject::connect(act_qp, &QAction::triggered, [scene_name]() {
@@ -1667,7 +1888,7 @@ void handle_hotkey_action(int action_id)
 		trigger_obs_transition("fade_transition");
 		break;
 	case 3:
-		trigger_obs_transition("wipe_transition", "swipe_transition");
+		trigger_merge_transition();
 		break;
 	case 4:
 	case 5:
@@ -1849,6 +2070,7 @@ void update_card_states()
 	}
 
 	update_duration_buttons();
+	refresh_transition_combo();
 }
 
 void reflow_input_grid(bool force)
@@ -2339,6 +2561,11 @@ QWidget *create_input_grid_dock()
 		"QPushButton:hover { background-color: #1d4ed8; }");
 	QObject::connect(btn_add, &QPushButton::clicked, []() { open_add_input_menu(); });
 
+	auto *btn_title_ed = new QPushButton("Title Editor", bar);
+	btn_title_ed->setToolTip("Buka vMix Title Editor (Lower Third, Running Text, Event Title)");
+	btn_title_ed->setStyleSheet(bar_btn_style);
+	QObject::connect(btn_title_ed, &QPushButton::clicked, []() { vmix_title::open_title_editor(); });
+
 	auto *btn_rec = new QPushButton("Record", bar);
 	btn_rec->setStyleSheet(bar_btn_style);
 	QObject::connect(btn_rec, &QPushButton::clicked, []() {
@@ -2374,10 +2601,12 @@ QWidget *create_input_grid_dock()
 	QObject::connect(btn_refresh, &QPushButton::clicked, []() {
 		install_center_transition_panel();
 		ensure_inputs_dock_movable();
+		refresh_transition_combo();
 		rebuild_input_grid();
 	});
 
 	bar_layout->addWidget(btn_add);
+	bar_layout->addWidget(btn_title_ed);
 	bar_layout->addWidget(btn_rec);
 	bar_layout->addWidget(btn_stream);
 	bar_layout->addWidget(btn_studio);
@@ -2479,7 +2708,10 @@ void on_frontend_event(enum obs_frontend_event event, void *private_data)
 			QPointer<QWidget> target = g_grid_content;
 			QMetaObject::invokeMethod(
 				target,
-				[]() { rebuild_input_grid(); },
+				[]() {
+					rebuild_input_grid();
+					refresh_transition_combo();
+				},
 				Qt::QueuedConnection);
 		}
 		break;
@@ -2511,6 +2743,16 @@ void on_frontend_event(enum obs_frontend_event event, void *private_data)
 				Qt::QueuedConnection);
 		}
 		break;
+	case OBS_FRONTEND_EVENT_TRANSITION_CHANGED:
+	case OBS_FRONTEND_EVENT_TRANSITION_LIST_CHANGED:
+		if (g_grid_content && !g_shutting_down) {
+			QPointer<QWidget> target = g_grid_content;
+			QMetaObject::invokeMethod(
+				target,
+				[]() { refresh_transition_combo(); },
+				Qt::QueuedConnection);
+		}
+		break;
 	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
 	case OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED:
 	case OBS_FRONTEND_EVENT_TRANSITION_DURATION_CHANGED:
@@ -2528,12 +2770,14 @@ void on_frontend_event(enum obs_frontend_event event, void *private_data)
 		break;
 	case OBS_FRONTEND_EVENT_EXIT:
 		g_shutting_down = true;
+		vmix_title::cleanup_title_editor();
 		cleanup_overlays_and_ftb();
 		clear_input_grid_immediately();
 		if (g_center_transition_panel) {
 			delete g_center_transition_panel;
 			g_center_transition_panel = nullptr;
 		}
+		g_transition_combo = nullptr;
 		g_hidden_native_widgets.clear();
 		g_grid_content = nullptr;
 		g_grid_layout = nullptr;
