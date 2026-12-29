@@ -18,35 +18,418 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <obs-module.h>
 #include <obs-frontend-api.h>
+#include <graphics/graphics.h>
 #include <plugin-support.h>
 
+#include <QAction>
+#include <QCursor>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMenu>
 #include <QMetaObject>
+#include <QMouseEvent>
+#include <QPaintEngine>
 #include <QPointer>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QScrollArea>
+#include <QShowEvent>
 #include <QString>
 #include <QTime>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <vector>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
 namespace {
 
+constexpr uint32_t OVERLAY_CHANNELS[4] = {20, 21, 22, 23};
+constexpr uint32_t FTB_CHANNEL = 25;
+
+class VmixPreviewWidget : public QWidget {
+public:
+	VmixPreviewWidget(const std::string &scene_name, std::function<void()> on_click, QWidget *parent = nullptr)
+		: QWidget(parent),
+		  on_click_(std::move(on_click))
+	{
+		setMinimumSize(160, 90);
+		setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+		setFixedHeight(92);
+		setCursor(Qt::PointingHandCursor);
+
+#ifdef _WIN32
+		setAttribute(Qt::WA_PaintOnScreen);
+		setAttribute(Qt::WA_StaticContents);
+		setAttribute(Qt::WA_NoSystemBackground);
+		setAttribute(Qt::WA_OpaquePaintEvent);
+		setAttribute(Qt::WA_DontCreateNativeAncestors);
+		setAttribute(Qt::WA_NativeWindow);
+#endif
+
+		if (obs_source_t *src = obs_get_source_by_name(scene_name.c_str())) {
+			weak_source_ = obs_source_get_weak_source(src);
+			obs_source_inc_showing(src);
+			obs_source_release(src);
+		}
+	}
+
+	~VmixPreviewWidget() override
+	{
+		destroy_display();
+		if (weak_source_) {
+			if (obs_source_t *src = obs_weak_source_get_source(weak_source_)) {
+				obs_source_dec_showing(src);
+				obs_source_release(src);
+			}
+			obs_weak_source_release(weak_source_);
+			weak_source_ = nullptr;
+		}
+	}
+
+	void destroy_display()
+	{
+		if (display_) {
+			obs_display_remove_draw_callback(display_, draw_callback, this);
+			obs_display_destroy(display_);
+			display_ = nullptr;
+		}
+	}
+
+#ifdef _WIN32
+	QPaintEngine *paintEngine() const override { return nullptr; }
+#endif
+
+protected:
+	void paintEvent(QPaintEvent *event) override
+	{
+#ifdef _WIN32
+		(void)event;
+		if (!display_)
+			create_display();
+#else
+		QWidget::paintEvent(event);
+#endif
+	}
+
+	void showEvent(QShowEvent *event) override
+	{
+		QWidget::showEvent(event);
+		create_display();
+	}
+
+	void resizeEvent(QResizeEvent *event) override
+	{
+		QWidget::resizeEvent(event);
+		if (display_) {
+			qreal dpr = devicePixelRatioF();
+			uint32_t cx = static_cast<uint32_t>(std::max(1, static_cast<int>(width() * dpr)));
+			uint32_t cy = static_cast<uint32_t>(std::max(1, static_cast<int>(height() * dpr)));
+			obs_display_resize(display_, cx, cy);
+		} else {
+			create_display();
+		}
+	}
+
+	void mousePressEvent(QMouseEvent *event) override
+	{
+		if (event->button() == Qt::LeftButton && on_click_) {
+			on_click_();
+		}
+		QWidget::mousePressEvent(event);
+	}
+
+private:
+	void create_display()
+	{
+		if (display_ || !isVisible() || width() <= 0 || height() <= 0)
+			return;
+#ifdef _WIN32
+		gs_init_data info = {};
+		qreal dpr = devicePixelRatioF();
+		info.cx = static_cast<uint32_t>(std::max(1, static_cast<int>(width() * dpr)));
+		info.cy = static_cast<uint32_t>(std::max(1, static_cast<int>(height() * dpr)));
+		info.format = GS_BGRA;
+		info.zsformat = GS_ZS_NONE;
+		info.window.hwnd = reinterpret_cast<void *>(winId());
+
+		display_ = obs_display_create(&info, 0xFF0B0F14);
+		if (display_) {
+			obs_display_add_draw_callback(display_, draw_callback, this);
+		}
+#endif
+	}
+
+	static void draw_callback(void *data, uint32_t cx, uint32_t cy)
+	{
+		auto *self = static_cast<VmixPreviewWidget *>(data);
+		if (!self->weak_source_ || cx == 0 || cy == 0)
+			return;
+
+		obs_source_t *src = obs_weak_source_get_source(self->weak_source_);
+		if (!src)
+			return;
+
+		uint32_t src_cx = obs_source_get_width(src);
+		uint32_t src_cy = obs_source_get_height(src);
+		struct obs_video_info ovi = {};
+		if ((src_cx == 0 || src_cy == 0) && obs_get_video_info(&ovi)) {
+			src_cx = ovi.base_width;
+			src_cy = ovi.base_height;
+		}
+		if (src_cx == 0)
+			src_cx = 1920;
+		if (src_cy == 0)
+			src_cy = 1080;
+
+		float target_aspect = static_cast<float>(src_cx) / static_cast<float>(src_cy);
+		float widget_aspect = static_cast<float>(cx) / static_cast<float>(cy);
+
+		int new_cx = static_cast<int>(cx);
+		int new_cy = static_cast<int>(cy);
+		if (widget_aspect > target_aspect) {
+			new_cx = static_cast<int>(static_cast<float>(cy) * target_aspect);
+		} else {
+			new_cy = static_cast<int>(static_cast<float>(cx) / target_aspect);
+		}
+		int x = (static_cast<int>(cx) - new_cx) / 2;
+		int y = (static_cast<int>(cy) - new_cy) / 2;
+
+		gs_viewport_push();
+		gs_projection_push();
+		gs_ortho(0.0f, static_cast<float>(src_cx), 0.0f, static_cast<float>(src_cy), -100.0f, 100.0f);
+		gs_set_viewport(x, y, new_cx, new_cy);
+
+		obs_source_video_render(src);
+
+		gs_projection_pop();
+		gs_viewport_pop();
+		obs_source_release(src);
+	}
+
+	obs_weak_source_t *weak_source_ = nullptr;
+	obs_display_t *display_ = nullptr;
+	std::function<void()> on_click_;
+};
+
+struct CardEntry {
+	std::string scene_name;
+	QPointer<QPushButton> header_btn;
+	QPointer<QPushButton> audio_btn;
+	std::array<QPointer<QPushButton>, 4> ov_btns;
+};
+
+struct AudioScanData {
+	bool has_audio = false;
+	bool any_unmuted = false;
+};
+
+struct SceneItemInfo {
+	std::string name;
+	bool visible = true;
+};
+
 QPointer<QWidget> g_grid_content;
 QPointer<QGridLayout> g_grid_layout;
+QPointer<QPushButton> g_ftb_btn;
+QPointer<QPushButton> g_stream_btn;
+QPointer<QPushButton> g_record_btn;
+std::array<QPointer<QPushButton>, 4> g_ov_status_btns;
+std::vector<CardEntry> g_cards;
 
-void select_transition_by_id(const char *transition_id)
+std::array<obs_source_t *, 4> g_overlay_transitions = {nullptr, nullptr, nullptr, nullptr};
+std::array<std::string, 4> g_overlay_scenes;
+
+obs_source_t *g_ftb_transition = nullptr;
+obs_source_t *g_ftb_black = nullptr;
+bool g_ftb_active = false;
+bool g_shutting_down = false;
+
+void update_card_states();
+
+bool scan_scene_audio_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
 {
+	(void)scene;
+	auto *data = static_cast<AudioScanData *>(param);
+	obs_source_t *src = obs_sceneitem_get_source(item);
+	if (src && (obs_source_get_output_flags(src) & OBS_SOURCE_AUDIO)) {
+		data->has_audio = true;
+		if (!obs_source_muted(src)) {
+			data->any_unmuted = true;
+		}
+	}
+	return true;
+}
+
+bool set_scene_audio_mute_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
+{
+	(void)scene;
+	bool mute = *static_cast<bool *>(param);
+	obs_source_t *src = obs_sceneitem_get_source(item);
+	if (src && (obs_source_get_output_flags(src) & OBS_SOURCE_AUDIO)) {
+		obs_source_set_muted(src, mute);
+	}
+	return true;
+}
+
+bool collect_scene_items_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
+{
+	(void)scene;
+	auto *list = static_cast<std::vector<SceneItemInfo> *>(param);
+	obs_source_t *src = obs_sceneitem_get_source(item);
+	if (src) {
+		const char *n = obs_source_get_name(src);
+		if (n) {
+			list->push_back({std::string(n), obs_sceneitem_visible(item)});
+		}
+	}
+	return true;
+}
+
+AudioScanData get_scene_audio_state(const std::string &scene_name)
+{
+	AudioScanData data;
+	obs_source_t *src = obs_get_source_by_name(scene_name.c_str());
+	if (!src)
+		return data;
+
+	if (obs_scene_t *scene = obs_scene_from_source(src)) {
+		obs_scene_enum_items(scene, scan_scene_audio_cb, &data);
+	}
+	obs_source_release(src);
+	return data;
+}
+
+void toggle_scene_audio(const std::string &scene_name)
+{
+	AudioScanData state = get_scene_audio_state(scene_name);
+	if (!state.has_audio)
+		return;
+
+	bool should_mute = state.any_unmuted;
+	obs_source_t *src = obs_get_source_by_name(scene_name.c_str());
+	if (!src)
+		return;
+
+	if (obs_scene_t *scene = obs_scene_from_source(src)) {
+		obs_scene_enum_items(scene, set_scene_audio_mute_cb, &should_mute);
+	}
+	obs_source_release(src);
+	update_card_states();
+}
+
+void toggle_overlay_slot(size_t slot, const std::string &scene_name)
+{
+	if (slot >= 4 || g_shutting_down)
+		return;
+
+	if (!g_overlay_transitions[slot]) {
+		std::string tr_name = "vmix_overlay_tr_" + std::to_string(slot + 1);
+		g_overlay_transitions[slot] = obs_source_create_private("fade_transition", tr_name.c_str(), nullptr);
+		if (g_overlay_transitions[slot]) {
+			obs_set_output_source(OVERLAY_CHANNELS[slot], g_overlay_transitions[slot]);
+		}
+	}
+
+	if (!g_overlay_transitions[slot])
+		return;
+
+	if (scene_name.empty() || g_overlay_scenes[slot] == scene_name) {
+		obs_transition_start(g_overlay_transitions[slot], OBS_TRANSITION_MODE_AUTO, 250, nullptr);
+		g_overlay_scenes[slot].clear();
+	} else {
+		obs_source_t *src = obs_get_source_by_name(scene_name.c_str());
+		if (src) {
+			obs_transition_start(g_overlay_transitions[slot], OBS_TRANSITION_MODE_AUTO, 250, src);
+			g_overlay_scenes[slot] = scene_name;
+			obs_source_release(src);
+		}
+	}
+
+	update_card_states();
+}
+
+void toggle_ftb()
+{
+	if (g_shutting_down)
+		return;
+
+	if (!g_ftb_black) {
+		struct obs_video_info ovi = {};
+		uint32_t w = 1920;
+		uint32_t h = 1080;
+		if (obs_get_video_info(&ovi) && ovi.base_width > 0 && ovi.base_height > 0) {
+			w = ovi.base_width;
+			h = ovi.base_height;
+		}
+		obs_data_t *settings = obs_data_create();
+		obs_data_set_int(settings, "color", 0xFF000000);
+		obs_data_set_int(settings, "width", static_cast<long long>(w));
+		obs_data_set_int(settings, "height", static_cast<long long>(h));
+
+		g_ftb_black = obs_source_create_private("color_source_v3", "vmix_ftb_black", settings);
+		if (!g_ftb_black) {
+			g_ftb_black = obs_source_create_private("color_source", "vmix_ftb_black", settings);
+		}
+		obs_data_release(settings);
+	}
+
+	if (!g_ftb_transition) {
+		g_ftb_transition = obs_source_create_private("fade_transition", "vmix_ftb_tr", nullptr);
+		if (g_ftb_transition) {
+			obs_set_output_source(FTB_CHANNEL, g_ftb_transition);
+		}
+	}
+
+	if (!g_ftb_transition || !g_ftb_black)
+		return;
+
+	g_ftb_active = !g_ftb_active;
+	if (g_ftb_active) {
+		obs_transition_start(g_ftb_transition, OBS_TRANSITION_MODE_AUTO, 400, g_ftb_black);
+	} else {
+		obs_transition_start(g_ftb_transition, OBS_TRANSITION_MODE_AUTO, 400, nullptr);
+	}
+
+	update_card_states();
+}
+
+void cleanup_overlays_and_ftb()
+{
+	for (size_t i = 0; i < 4; ++i) {
+		obs_set_output_source(OVERLAY_CHANNELS[i], nullptr);
+		if (g_overlay_transitions[i]) {
+			obs_source_release(g_overlay_transitions[i]);
+			g_overlay_transitions[i] = nullptr;
+		}
+		g_overlay_scenes[i].clear();
+	}
+
+	obs_set_output_source(FTB_CHANNEL, nullptr);
+	if (g_ftb_transition) {
+		obs_source_release(g_ftb_transition);
+		g_ftb_transition = nullptr;
+	}
+	if (g_ftb_black) {
+		obs_source_release(g_ftb_black);
+		g_ftb_black = nullptr;
+	}
+	g_ftb_active = false;
+}
+
+bool select_transition_by_id(const char *transition_id)
+{
+	bool found = false;
 	obs_frontend_source_list transitions = {};
 	obs_frontend_get_transitions(&transitions);
 
@@ -55,19 +438,23 @@ void select_transition_by_id(const char *transition_id)
 		const char *id = obs_source_get_id(src);
 		if (id && std::strcmp(id, transition_id) == 0) {
 			obs_frontend_set_current_transition(src);
+			found = true;
 			break;
 		}
 	}
 
 	obs_frontend_source_list_free(&transitions);
+	return found;
 }
 
-void trigger_obs_transition(const char *transition_id)
+void trigger_obs_transition(const char *transition_id, const char *fallback_id = nullptr)
 {
 	if (!obs_frontend_preview_program_mode_active()) {
 		obs_frontend_set_preview_program_mode(true);
 	}
-	select_transition_by_id(transition_id);
+	if (!select_transition_by_id(transition_id) && fallback_id) {
+		select_transition_by_id(fallback_id);
+	}
 	obs_frontend_preview_program_trigger_transition();
 }
 
@@ -95,27 +482,79 @@ void send_scene_to_program(const std::string &scene_name, const char *transition
 	obs_source_release(src);
 }
 
-void open_scene_filters(const std::string &scene_name)
+void open_card_settings_menu(const std::string &scene_name)
 {
-	obs_source_t *src = obs_get_source_by_name(scene_name.c_str());
-	if (!src)
-		return;
+	QMenu menu;
+	menu.setStyleSheet(
+		"QMenu { background-color: #161b22; color: #e5e7eb; border: 1px solid #354254; }"
+		"QMenu::item:selected { background-color: #2563eb; }");
 
-	obs_frontend_open_source_filters(src);
-	obs_source_release(src);
+	QAction *act_filters = menu.addAction("Scene Filters (OBS)...");
+	QObject::connect(act_filters, &QAction::triggered, [scene_name]() {
+		if (obs_source_t *src = obs_get_source_by_name(scene_name.c_str())) {
+			obs_frontend_open_source_filters(src);
+			obs_source_release(src);
+		}
+	});
+
+	menu.addSeparator();
+
+	std::vector<SceneItemInfo> items;
+	if (obs_source_t *src = obs_get_source_by_name(scene_name.c_str())) {
+		if (obs_scene_t *scene = obs_scene_from_source(src)) {
+			obs_scene_enum_items(scene, collect_scene_items_cb, &items);
+		}
+		obs_source_release(src);
+	}
+
+	if (items.empty()) {
+		QAction *empty_act = menu.addAction("(Belum ada Source di Scene ini)");
+		empty_act->setEnabled(false);
+	} else {
+		for (const auto &it : items) {
+			QString title = QString("%1 %2")
+						.arg(it.visible ? "[ON]" : "[OFF]")
+						.arg(QString::fromUtf8(it.name.c_str()));
+			QMenu *sub = menu.addMenu(title);
+			std::string child_name = it.name;
+
+			QAction *prop_act = sub->addAction("Properties (OBS)...");
+			QObject::connect(prop_act, &QAction::triggered, [child_name]() {
+				if (obs_source_t *s = obs_get_source_by_name(child_name.c_str())) {
+					obs_frontend_open_source_properties(s);
+					obs_source_release(s);
+				}
+			});
+
+			QAction *filt_act = sub->addAction("Filters (OBS)...");
+			QObject::connect(filt_act, &QAction::triggered, [child_name]() {
+				if (obs_source_t *s = obs_get_source_by_name(child_name.c_str())) {
+					obs_frontend_open_source_filters(s);
+					obs_source_release(s);
+				}
+			});
+
+			QAction *vis_act = sub->addAction(it.visible ? "Sembunyikan Source" : "Tampilkan Source");
+			QObject::connect(vis_act, &QAction::triggered, [scene_name, child_name]() {
+				if (obs_source_t *sc_src = obs_get_source_by_name(scene_name.c_str())) {
+					if (obs_scene_t *sc = obs_scene_from_source(sc_src)) {
+						if (obs_sceneitem_t *si = obs_scene_find_source(sc, child_name.c_str())) {
+							obs_sceneitem_set_visible(si, !obs_sceneitem_visible(si));
+						}
+					}
+					obs_source_release(sc_src);
+				}
+			});
+		}
+	}
+
+	menu.exec(QCursor::pos());
 }
 
-void rebuild_input_grid()
+void update_card_states()
 {
-	if (!g_grid_layout || !g_grid_content)
+	if (g_shutting_down)
 		return;
-
-	while (QLayoutItem *item = g_grid_layout->takeAt(0)) {
-		if (QWidget *w = item->widget()) {
-			w->deleteLater();
-		}
-		delete item;
-	}
 
 	std::string program_name;
 	if (obs_source_t *prog = obs_frontend_get_current_scene()) {
@@ -135,10 +574,111 @@ void rebuild_input_grid()
 		}
 	}
 
+	for (const auto &card : g_cards) {
+		bool is_program = (card.scene_name == program_name);
+		bool is_preview = (!is_program && card.scene_name == preview_name);
+
+		QString header_color = "#1e3a5f";
+		if (is_program) {
+			header_color = "#16a34a";
+		} else if (is_preview) {
+			header_color = "#d97706";
+		}
+
+		if (card.header_btn) {
+			card.header_btn->setStyleSheet(
+				QString("QPushButton { background-color: %1; color: #ffffff; font-weight: 700;"
+					" text-align: left; padding: 4px 6px; border: none; }"
+					"QPushButton:hover { opacity: 0.92; }")
+					.arg(header_color));
+		}
+
+		if (card.audio_btn) {
+			AudioScanData audio = get_scene_audio_state(card.scene_name);
+			if (!audio.has_audio) {
+				card.audio_btn->setStyleSheet(
+					"QPushButton { background-color: #161b22; color: #475569; border: 1px solid #26303e;"
+					" border-radius: 2px; padding: 2px 4px; font-size: 10px; font-weight: 700; }");
+			} else if (audio.any_unmuted) {
+				card.audio_btn->setStyleSheet(
+					"QPushButton { background-color: #15803d; color: #ffffff; border: 1px solid #22c55e;"
+					" border-radius: 2px; padding: 2px 4px; font-size: 10px; font-weight: 700; }");
+			} else {
+				card.audio_btn->setStyleSheet(
+					"QPushButton { background-color: #232c38; color: #94a3b8; border: 1px solid #354254;"
+					" border-radius: 2px; padding: 2px 4px; font-size: 10px; font-weight: 700; }");
+			}
+		}
+
+		for (size_t s = 0; s < 4; ++s) {
+			if (!card.ov_btns[s])
+				continue;
+			bool active = (!g_overlay_scenes[s].empty() && g_overlay_scenes[s] == card.scene_name);
+			if (active) {
+				card.ov_btns[s]->setStyleSheet(
+					"QPushButton { background-color: #16a34a; color: #ffffff; border: 1px solid #4ade80;"
+					" border-radius: 2px; padding: 2px 0px; font-size: 10px; font-weight: 700; }");
+			} else {
+				card.ov_btns[s]->setStyleSheet(
+					"QPushButton { background-color: #1e2631; color: #cbd5e1; border: 1px solid #334155;"
+					" border-radius: 2px; padding: 2px 0px; font-size: 10px; font-weight: 700; }"
+					"QPushButton:hover { background-color: #334155; }");
+			}
+		}
+	}
+
+	for (size_t s = 0; s < 4; ++s) {
+		if (!g_ov_status_btns[s])
+			continue;
+		bool active = !g_overlay_scenes[s].empty();
+		g_ov_status_btns[s]->setStyleSheet(
+			active ? "QPushButton { background-color: #16a34a; color: #ffffff; border: 1px solid #4ade80;"
+				 " border-radius: 2px; padding: 3px 0px; font-weight: 700; }"
+			       : "QPushButton { background-color: #1e2631; color: #94a3b8; border: 1px solid #334155;"
+				 " border-radius: 2px; padding: 3px 0px; font-weight: 700; }");
+	}
+
+	if (g_ftb_btn) {
+		g_ftb_btn->setStyleSheet(
+			g_ftb_active
+				? "QPushButton { background-color: #dc2626; color: #ffffff; border: 1px solid #f87171;"
+				  " border-radius: 3px; padding: 6px 4px; font-weight: 700; }"
+				: "QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
+				  " border-radius: 3px; padding: 6px 4px; font-weight: 700; }"
+				  "QPushButton:hover { background-color: #334155; }");
+	}
+}
+
+void clear_input_grid_immediately()
+{
+	g_cards.clear();
+	if (!g_grid_layout)
+		return;
+
+	while (QLayoutItem *item = g_grid_layout->takeAt(0)) {
+		if (QWidget *w = item->widget()) {
+			delete w;
+		}
+		delete item;
+	}
+}
+
+void rebuild_input_grid()
+{
+	if (!g_grid_layout || !g_grid_content || g_shutting_down)
+		return;
+
+	clear_input_grid_immediately();
+
 	obs_frontend_source_list scenes = {};
 	obs_frontend_get_scenes(&scenes);
 
 	const int cols = 4;
+	const char *mini_btn_style =
+		"QPushButton { background-color: #232c38; color: #e5e7eb; border: 1px solid #354254;"
+		" border-radius: 2px; padding: 2px 4px; font-size: 10px; font-weight: 600; }"
+		"QPushButton:hover { background-color: #334155; }";
+
 	for (size_t i = 0; i < scenes.sources.num; ++i) {
 		obs_source_t *scene = scenes.sources.array[i];
 		const char *raw_name = obs_source_get_name(scene);
@@ -146,59 +686,39 @@ void rebuild_input_grid()
 			continue;
 
 		std::string scene_name(raw_name);
-		bool is_program = (scene_name == program_name);
-		bool is_preview = (!is_program && scene_name == preview_name);
-
-		QString header_color = "#1e3a5f";
-		QString status_text = "STANDBY";
-		if (is_program) {
-			header_color = "#16a34a";
-			status_text = "LIVE (PROGRAM)";
-		} else if (is_preview) {
-			header_color = "#d97706";
-			status_text = "PREVIEW";
-		}
 
 		auto *card = new QFrame(g_grid_content);
 		card->setFrameShape(QFrame::StyledPanel);
-		card->setMinimumSize(175, 130);
+		card->setMinimumWidth(172);
 		card->setStyleSheet(
 			"QFrame { background-color: #161b22; border: 1px solid #2b3544; border-radius: 3px; }");
 
 		auto *card_layout = new QVBoxLayout(card);
 		card_layout->setContentsMargins(0, 0, 0, 4);
-		card_layout->setSpacing(4);
+		card_layout->setSpacing(3);
 
-		auto *header = new QLabel(
+		auto *header_btn = new QPushButton(
 			QString(" %1  %2").arg(static_cast<int>(i) + 1).arg(QString::fromUtf8(raw_name)),
 			card);
-		header->setStyleSheet(
-			QString("background-color: %1; color: #ffffff; font-weight: 700; padding: 4px 6px; border: none;")
-				.arg(header_color));
-		card_layout->addWidget(header);
-
-		auto *preview_btn = new QPushButton(status_text, card);
-		preview_btn->setMinimumHeight(64);
-		preview_btn->setStyleSheet(
-			"QPushButton { background-color: #0b0f14; color: #94a3b8; border: none; font-weight: 600; }"
-			"QPushButton:hover { background-color: #111827; color: #ffffff; }");
-		QObject::connect(preview_btn, &QPushButton::clicked, [scene_name]() {
+		header_btn->setCursor(Qt::PointingHandCursor);
+		QObject::connect(header_btn, &QPushButton::clicked, [scene_name]() {
 			send_scene_to_preview(scene_name);
 		});
-		card_layout->addWidget(preview_btn);
+		card_layout->addWidget(header_btn);
 
-		auto *btn_row = new QHBoxLayout();
-		btn_row->setContentsMargins(4, 0, 4, 0);
-		btn_row->setSpacing(3);
+		auto *preview = new VmixPreviewWidget(
+			scene_name,
+			[scene_name]() { send_scene_to_preview(scene_name); },
+			card);
+		card_layout->addWidget(preview);
 
-		const char *mini_btn_style =
-			"QPushButton { background-color: #232c38; color: #e5e7eb; border: 1px solid #354254;"
-			" border-radius: 2px; padding: 3px 5px; font-size: 11px; font-weight: 600; }"
-			"QPushButton:hover { background-color: #334155; }";
+		auto *row1 = new QHBoxLayout();
+		row1->setContentsMargins(4, 0, 4, 0);
+		row1->setSpacing(3);
 
-		auto *btn_fade = new QPushButton("Quick Play", card);
-		btn_fade->setStyleSheet(mini_btn_style);
-		QObject::connect(btn_fade, &QPushButton::clicked, [scene_name]() {
+		auto *btn_qp = new QPushButton("Quick Play", card);
+		btn_qp->setStyleSheet(mini_btn_style);
+		QObject::connect(btn_qp, &QPushButton::clicked, [scene_name]() {
 			send_scene_to_program(scene_name, "fade_transition");
 		});
 
@@ -208,25 +728,55 @@ void rebuild_input_grid()
 			send_scene_to_program(scene_name, "cut_transition");
 		});
 
-		auto *btn_gear = new QPushButton(QString::fromUtf8("\xE2\x9A\x99"), card);
-		btn_gear->setToolTip("Buka Filters OBS untuk Scene ini");
-		btn_gear->setMaximumWidth(28);
-		btn_gear->setStyleSheet(mini_btn_style);
-		QObject::connect(btn_gear, &QPushButton::clicked, [scene_name]() {
-			open_scene_filters(scene_name);
+		auto *btn_audio = new QPushButton("Audio", card);
+		btn_audio->setToolTip("Mute / Unmute sumber audio di Scene ini");
+		QObject::connect(btn_audio, &QPushButton::clicked, [scene_name]() {
+			toggle_scene_audio(scene_name);
 		});
 
-		btn_row->addWidget(btn_fade);
-		btn_row->addWidget(btn_cut);
-		btn_row->addWidget(btn_gear);
-		card_layout->addLayout(btn_row);
+		row1->addWidget(btn_qp);
+		row1->addWidget(btn_cut);
+		row1->addWidget(btn_audio);
+		card_layout->addLayout(row1);
+
+		auto *row2 = new QHBoxLayout();
+		row2->setContentsMargins(4, 0, 4, 0);
+		row2->setSpacing(3);
+
+		CardEntry entry;
+		entry.scene_name = scene_name;
+		entry.header_btn = header_btn;
+		entry.audio_btn = btn_audio;
+
+		for (size_t s = 0; s < 4; ++s) {
+			auto *ov_btn = new QPushButton(QString::number(static_cast<int>(s) + 1), card);
+			ov_btn->setToolTip(QString("Overlay Channel %1 (Fade In / Out di atas Program)")
+						   .arg(static_cast<int>(s) + 1));
+			QObject::connect(ov_btn, &QPushButton::clicked, [s, scene_name]() {
+				toggle_overlay_slot(s, scene_name);
+			});
+			row2->addWidget(ov_btn);
+			entry.ov_btns[s] = ov_btn;
+		}
+
+		auto *btn_gear = new QPushButton(QString::fromUtf8("\xE2\x9A\x99"), card);
+		btn_gear->setToolTip("Buka Properties, Filters, dan daftar Source OBS");
+		btn_gear->setMaximumWidth(26);
+		btn_gear->setStyleSheet(mini_btn_style);
+		QObject::connect(btn_gear, &QPushButton::clicked, [scene_name]() {
+			open_card_settings_menu(scene_name);
+		});
+		row2->addWidget(btn_gear);
+		card_layout->addLayout(row2);
 
 		int row = static_cast<int>(i) / cols;
 		int col = static_cast<int>(i) % cols;
 		g_grid_layout->addWidget(card, row, col);
+		g_cards.push_back(entry);
 	}
 
 	obs_frontend_source_list_free(&scenes);
+	update_card_states();
 }
 
 QWidget *create_transition_dock()
@@ -238,11 +788,11 @@ QWidget *create_transition_dock()
 
 	auto *layout = new QVBoxLayout(container);
 	layout->setContentsMargins(6, 6, 6, 6);
-	layout->setSpacing(6);
+	layout->setSpacing(5);
 
 	const char *btn_style =
 		"QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
-		" border-radius: 3px; padding: 7px 4px; font-weight: 700; }"
+		" border-radius: 3px; padding: 6px 4px; font-weight: 700; }"
 		"QPushButton:hover { background-color: #334155; }"
 		"QPushButton:pressed { background-color: #2563eb; }";
 
@@ -256,7 +806,9 @@ QWidget *create_transition_dock()
 	QPushButton *btn_quick = add_btn("Quick Play");
 	QPushButton *btn_cut = add_btn("Cut");
 	QPushButton *btn_fade = add_btn("Fade");
-	QPushButton *btn_studio = add_btn("Studio Mode");
+	QPushButton *btn_wipe = add_btn("Wipe");
+	QPushButton *btn_ftb = add_btn("FTB");
+	g_ftb_btn = btn_ftb;
 
 	QObject::connect(btn_quick, &QPushButton::clicked, []() {
 		trigger_obs_transition("fade_transition");
@@ -267,6 +819,23 @@ QWidget *create_transition_dock()
 	QObject::connect(btn_fade, &QPushButton::clicked, []() {
 		trigger_obs_transition("fade_transition");
 	});
+	QObject::connect(btn_wipe, &QPushButton::clicked, []() {
+		trigger_obs_transition("wipe_transition", "swipe_transition");
+	});
+	QObject::connect(btn_ftb, &QPushButton::clicked, []() { toggle_ftb(); });
+
+	auto *ov_row = new QHBoxLayout();
+	ov_row->setSpacing(3);
+	for (size_t s = 0; s < 4; ++s) {
+		auto *btn = new QPushButton(QString::number(static_cast<int>(s) + 1), container);
+		btn->setToolTip(QString("Klik untuk mematikan Overlay %1").arg(static_cast<int>(s) + 1));
+		QObject::connect(btn, &QPushButton::clicked, [s]() { toggle_overlay_slot(s, ""); });
+		ov_row->addWidget(btn);
+		g_ov_status_btns[s] = btn;
+	}
+	layout->addLayout(ov_row);
+
+	QPushButton *btn_studio = add_btn("Studio Mode");
 	QObject::connect(btn_studio, &QPushButton::clicked, []() {
 		bool active = obs_frontend_preview_program_mode_active();
 		obs_frontend_set_preview_program_mode(!active);
@@ -291,6 +860,24 @@ QWidget *create_transition_dock()
 		clock_lbl->setText(QTime::currentTime().toString("HH:mm:ss"));
 		bool streaming = obs_frontend_streaming_active();
 		bool recording = obs_frontend_recording_active();
+
+		if (g_stream_btn) {
+			g_stream_btn->setText(streaming ? "STOP STREAM" : "Stream");
+			g_stream_btn->setStyleSheet(
+				streaming ? "QPushButton { background-color: #dc2626; color: #ffffff; border: 1px solid #f87171;"
+					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }"
+					  : "QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
+					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }");
+		}
+		if (g_record_btn) {
+			g_record_btn->setText(recording ? "STOP REC" : "Record");
+			g_record_btn->setStyleSheet(
+				recording ? "QPushButton { background-color: #d97706; color: #ffffff; border: 1px solid #fbbf24;"
+					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }"
+					  : "QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
+					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }");
+		}
+
 		if (streaming && recording) {
 			live_badge->setText("LIVE + REC");
 			live_badge->setStyleSheet(
@@ -317,8 +904,15 @@ QWidget *create_transition_dock()
 
 QWidget *create_input_grid_dock()
 {
-	auto *scroll = new QScrollArea();
-	scroll->setObjectName("vmixInputGridDock");
+	auto *wrapper = new QWidget();
+	wrapper->setObjectName("vmixInputGridDock");
+	wrapper->setStyleSheet("QWidget#vmixInputGridDock { background-color: #0f1318; }");
+
+	auto *outer = new QVBoxLayout(wrapper);
+	outer->setContentsMargins(0, 0, 0, 0);
+	outer->setSpacing(0);
+
+	auto *scroll = new QScrollArea(wrapper);
 	scroll->setWidgetResizable(true);
 	scroll->setFrameShape(QFrame::NoFrame);
 	scroll->setStyleSheet("QScrollArea { background-color: #0f1318; }");
@@ -335,7 +929,52 @@ QWidget *create_input_grid_dock()
 	g_grid_layout = grid;
 
 	scroll->setWidget(content);
-	return scroll;
+	outer->addWidget(scroll, 1);
+
+	auto *bar = new QFrame(wrapper);
+	bar->setStyleSheet("QFrame { background-color: #131820; border-top: 1px solid #2b3544; }");
+	auto *bar_layout = new QHBoxLayout(bar);
+	bar_layout->setContentsMargins(6, 4, 6, 4);
+	bar_layout->setSpacing(6);
+
+	const char *bar_btn_style =
+		"QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
+		" border-radius: 3px; padding: 4px 10px; font-weight: 700; }"
+		"QPushButton:hover { background-color: #334155; }";
+
+	auto *btn_rec = new QPushButton("Record", bar);
+	btn_rec->setStyleSheet(bar_btn_style);
+	QObject::connect(btn_rec, &QPushButton::clicked, []() {
+		if (obs_frontend_recording_active()) {
+			obs_frontend_recording_stop();
+		} else {
+			obs_frontend_recording_start();
+		}
+	});
+	g_record_btn = btn_rec;
+
+	auto *btn_stream = new QPushButton("Stream", bar);
+	btn_stream->setStyleSheet(bar_btn_style);
+	QObject::connect(btn_stream, &QPushButton::clicked, []() {
+		if (obs_frontend_streaming_active()) {
+			obs_frontend_streaming_stop();
+		} else {
+			obs_frontend_streaming_start();
+		}
+	});
+	g_stream_btn = btn_stream;
+
+	auto *btn_refresh = new QPushButton("Refresh Inputs", bar);
+	btn_refresh->setStyleSheet(bar_btn_style);
+	QObject::connect(btn_refresh, &QPushButton::clicked, []() { rebuild_input_grid(); });
+
+	bar_layout->addWidget(btn_rec);
+	bar_layout->addWidget(btn_stream);
+	bar_layout->addStretch();
+	bar_layout->addWidget(btn_refresh);
+
+	outer->addWidget(bar);
+	return wrapper;
 }
 
 void on_frontend_event(enum obs_frontend_event event, void *private_data)
@@ -344,13 +983,9 @@ void on_frontend_event(enum obs_frontend_event event, void *private_data)
 
 	switch (event) {
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
-	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
-	case OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED:
 	case OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED:
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
-	case OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED:
-	case OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED:
-		if (g_grid_content) {
+		if (g_grid_content && !g_shutting_down) {
 			QPointer<QWidget> target = g_grid_content;
 			QMetaObject::invokeMethod(
 				target,
@@ -358,7 +993,26 @@ void on_frontend_event(enum obs_frontend_event event, void *private_data)
 				Qt::QueuedConnection);
 		}
 		break;
+	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
+	case OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED:
+	case OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED:
+	case OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED:
+		if (g_grid_content && !g_shutting_down) {
+			QPointer<QWidget> target = g_grid_content;
+			QMetaObject::invokeMethod(
+				target,
+				[]() { update_card_states(); },
+				Qt::QueuedConnection);
+		}
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
+		cleanup_overlays_and_ftb();
+		clear_input_grid_immediately();
+		break;
 	case OBS_FRONTEND_EVENT_EXIT:
+		g_shutting_down = true;
+		cleanup_overlays_and_ftb();
+		clear_input_grid_immediately();
 		g_grid_content = nullptr;
 		g_grid_layout = nullptr;
 		break;
@@ -383,5 +1037,6 @@ bool obs_module_load(void)
 void obs_module_unload(void)
 {
 	obs_frontend_remove_event_callback(on_frontend_event, nullptr);
+	cleanup_overlays_and_ftb();
 	obs_log(LOG_INFO, "plugin unloaded");
 }
