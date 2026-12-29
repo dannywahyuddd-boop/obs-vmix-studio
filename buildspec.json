@@ -33,13 +33,13 @@
     },
     "platformConfig": {
         "macos": {
-            "bundleId": "com.example.plugintemplate-for-obs"
+            "bundleId": "com.multimaxx.obs-vmix-ui"
         }
     },
-    "name": "plugintemplate-for-obs",
-    "displayName": "Plugin Template for OBS",
-    "version": "1.0.0",
-    "author": "Your Name Here",
-    "website": "https://example.com",
-    "email": "me@example.com"
+    "name": "obs-vmix-ui",
+    "displayName": "OBS vMix Studio UI",
+    "version": "0.1.0",
+    "author": "Multimaxx Production",
+    "website": "https://github.com/dannywahyuddd-boop/obs-vmix-studio",
+    "email": "dannywahyuddd-boop@users.noreply.github.com"
 }
