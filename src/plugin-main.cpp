@@ -46,6 +46,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QShowEvent>
 #include <QSlider>
 #include <QString>
+#include <QStringList>
 #include <QTime>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -56,6 +57,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -70,12 +72,15 @@ constexpr int CARD_WIDTHS[3] = {168, 208, 256};
 constexpr int PREVIEW_HEIGHTS[3] = {94, 117, 144};
 constexpr int DURATION_PRESETS[3] = {300, 500, 1000};
 
+constexpr size_t BASE_HOTKEY_COUNT = 8;
+constexpr size_t MAX_INPUT_HOTKEYS = 12;
+
 struct HotkeySpec {
 	const char *id;
 	const char *label;
 };
 
-constexpr std::array<HotkeySpec, 8> HOTKEY_SPECS = {{
+constexpr std::array<HotkeySpec, BASE_HOTKEY_COUNT + (MAX_INPUT_HOTKEYS * 2)> HOTKEY_SPECS = {{
 	{"vmix_ui_ftb", "vMix: FTB (Fade to Black)"},
 	{"vmix_ui_cut", "vMix: Cut (Preview -> Program)"},
 	{"vmix_ui_fade", "vMix: Fade (Preview -> Program)"},
@@ -84,6 +89,30 @@ constexpr std::array<HotkeySpec, 8> HOTKEY_SPECS = {{
 	{"vmix_ui_overlay_2", "vMix: Overlay 2 (Preview On / Off)"},
 	{"vmix_ui_overlay_3", "vMix: Overlay 3 (Preview On / Off)"},
 	{"vmix_ui_overlay_4", "vMix: Overlay 4 (Preview On / Off)"},
+	{"vmix_ui_input_cut_1", "vMix: Input 1 -> Program (Cut)"},
+	{"vmix_ui_input_cut_2", "vMix: Input 2 -> Program (Cut)"},
+	{"vmix_ui_input_cut_3", "vMix: Input 3 -> Program (Cut)"},
+	{"vmix_ui_input_cut_4", "vMix: Input 4 -> Program (Cut)"},
+	{"vmix_ui_input_cut_5", "vMix: Input 5 -> Program (Cut)"},
+	{"vmix_ui_input_cut_6", "vMix: Input 6 -> Program (Cut)"},
+	{"vmix_ui_input_cut_7", "vMix: Input 7 -> Program (Cut)"},
+	{"vmix_ui_input_cut_8", "vMix: Input 8 -> Program (Cut)"},
+	{"vmix_ui_input_cut_9", "vMix: Input 9 -> Program (Cut)"},
+	{"vmix_ui_input_cut_10", "vMix: Input 10 -> Program (Cut)"},
+	{"vmix_ui_input_cut_11", "vMix: Input 11 -> Program (Cut)"},
+	{"vmix_ui_input_cut_12", "vMix: Input 12 -> Program (Cut)"},
+	{"vmix_ui_input_fade_1", "vMix: Input 1 -> Program (Quick Play)"},
+	{"vmix_ui_input_fade_2", "vMix: Input 2 -> Program (Quick Play)"},
+	{"vmix_ui_input_fade_3", "vMix: Input 3 -> Program (Quick Play)"},
+	{"vmix_ui_input_fade_4", "vMix: Input 4 -> Program (Quick Play)"},
+	{"vmix_ui_input_fade_5", "vMix: Input 5 -> Program (Quick Play)"},
+	{"vmix_ui_input_fade_6", "vMix: Input 6 -> Program (Quick Play)"},
+	{"vmix_ui_input_fade_7", "vMix: Input 7 -> Program (Quick Play)"},
+	{"vmix_ui_input_fade_8", "vMix: Input 8 -> Program (Quick Play)"},
+	{"vmix_ui_input_fade_9", "vMix: Input 9 -> Program (Quick Play)"},
+	{"vmix_ui_input_fade_10", "vMix: Input 10 -> Program (Quick Play)"},
+	{"vmix_ui_input_fade_11", "vMix: Input 11 -> Program (Quick Play)"},
+	{"vmix_ui_input_fade_12", "vMix: Input 12 -> Program (Quick Play)"},
 }};
 
 class VmixPreviewWidget : public QWidget {
@@ -273,9 +302,12 @@ private:
 
 struct CardEntry {
 	std::string scene_name;
+	bool minimized = false;
 	QPointer<QFrame> card_frame;
-	QPointer<VmixPreviewWidget> preview_widget;
+	QPointer<QFrame> header_bar;
 	QPointer<QPushButton> header_btn;
+	QPointer<QPushButton> min_btn;
+	QPointer<VmixPreviewWidget> preview_widget;
 	QPointer<QPushButton> audio_btn;
 	std::array<QPointer<QPushButton>, 4> ov_btns;
 };
@@ -310,12 +342,11 @@ QPointer<QLabel> g_live_badge;
 std::array<QPointer<QPushButton>, 4> g_ov_status_btns;
 std::vector<QPointer<QWidget>> g_hidden_native_widgets;
 std::vector<CardEntry> g_cards;
+std::set<std::string> g_minimized_scenes;
 
 std::array<obs_source_t *, 4> g_overlay_transitions = {nullptr, nullptr, nullptr, nullptr};
 std::array<std::string, 4> g_overlay_scenes;
-std::array<obs_hotkey_id, 8> g_hotkeys = {
-	OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID,
-	OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID};
+std::vector<obs_hotkey_id> g_hotkeys;
 
 obs_source_t *g_ftb_transition = nullptr;
 obs_source_t *g_ftb_black = nullptr;
@@ -333,6 +364,82 @@ void toggle_overlay_slot(size_t slot, const std::string &scene_name);
 void toggle_ftb();
 void trigger_obs_transition(const char *transition_id, const char *fallback_id = nullptr);
 std::string make_unique_source_name(const std::string &base);
+
+void save_minimized_scenes()
+{
+	QStringList list;
+	for (const auto &name : g_minimized_scenes) {
+		list.append(QString::fromUtf8(name.c_str()));
+	}
+	QSettings settings("MultimaxxProduction", "OBSvMixUI");
+	settings.setValue("minimized_scenes", list);
+}
+
+void apply_card_minimized_visual(CardEntry &card)
+{
+	if (card.preview_widget) {
+		if (card.minimized) {
+			card.preview_widget->destroy_display();
+			card.preview_widget->hide();
+		} else {
+			card.preview_widget->show();
+		}
+	}
+	if (card.min_btn) {
+		card.min_btn->setText(card.minimized ? "+" : QString::fromUtf8("\xE2\x88\x92"));
+		card.min_btn->setToolTip(card.minimized ? "Tampilkan preview kartu"
+							: "Minimize kartu (hemat ruang)");
+	}
+	if (card.card_frame) {
+		card.card_frame->adjustSize();
+	}
+}
+
+void toggle_card_minimized(const std::string &scene_name)
+{
+	if (g_shutting_down)
+		return;
+
+	bool now_min = false;
+	auto it = g_minimized_scenes.find(scene_name);
+	if (it == g_minimized_scenes.end()) {
+		g_minimized_scenes.insert(scene_name);
+		now_min = true;
+	} else {
+		g_minimized_scenes.erase(it);
+		now_min = false;
+	}
+	save_minimized_scenes();
+
+	for (auto &card : g_cards) {
+		if (card.scene_name == scene_name) {
+			card.minimized = now_min;
+			apply_card_minimized_visual(card);
+			break;
+		}
+	}
+
+	reflow_input_grid(true);
+}
+
+void set_all_cards_minimized(bool minimized)
+{
+	if (g_shutting_down)
+		return;
+
+	if (!minimized) {
+		g_minimized_scenes.clear();
+	}
+	for (auto &card : g_cards) {
+		card.minimized = minimized;
+		if (minimized) {
+			g_minimized_scenes.insert(card.scene_name);
+		}
+		apply_card_minimized_visual(card);
+	}
+	save_minimized_scenes();
+	reflow_input_grid(true);
+}
 
 bool layout_contains_widget(QLayout *layout, QWidget *target)
 {
@@ -988,6 +1095,27 @@ void send_scene_to_program(const std::string &scene_name, const char *transition
 	obs_source_release(src);
 }
 
+void send_card_index_to_program(size_t index, const char *transition_id)
+{
+	if (g_shutting_down)
+		return;
+
+	if (index < g_cards.size()) {
+		send_scene_to_program(g_cards[index].scene_name, transition_id);
+		return;
+	}
+
+	obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+	if (index < scenes.sources.num) {
+		const char *raw_name = obs_source_get_name(scenes.sources.array[index]);
+		if (raw_name) {
+			send_scene_to_program(std::string(raw_name), transition_id);
+		}
+	}
+	obs_frontend_source_list_free(&scenes);
+}
+
 std::string make_unique_source_name(const std::string &base)
 {
 	for (int idx = 1; idx < 1000; ++idx) {
@@ -1103,6 +1231,10 @@ void rename_scene_dialog(const std::string &scene_name)
 				g_overlay_scenes[s] = new_name;
 			}
 		}
+		if (g_minimized_scenes.erase(scene_name) > 0) {
+			g_minimized_scenes.insert(new_name);
+			save_minimized_scenes();
+		}
 		rebuild_input_grid();
 	}
 }
@@ -1146,6 +1278,10 @@ void delete_scene_dialog(const std::string &scene_name)
 		if (g_overlay_scenes[s] == scene_name) {
 			toggle_overlay_slot(s, "");
 		}
+	}
+
+	if (g_minimized_scenes.erase(scene_name) > 0) {
+		save_minimized_scenes();
 	}
 
 	if (obs_source_t *src = obs_get_source_by_name(scene_name.c_str())) {
@@ -1243,6 +1379,20 @@ void handle_hotkey_action(int action_id)
 	if (g_shutting_down)
 		return;
 
+	if (action_id >= static_cast<int>(BASE_HOTKEY_COUNT) &&
+	    action_id < static_cast<int>(BASE_HOTKEY_COUNT + MAX_INPUT_HOTKEYS)) {
+		size_t slot = static_cast<size_t>(action_id - static_cast<int>(BASE_HOTKEY_COUNT));
+		send_card_index_to_program(slot, "cut_transition");
+		return;
+	}
+
+	if (action_id >= static_cast<int>(BASE_HOTKEY_COUNT + MAX_INPUT_HOTKEYS) &&
+	    action_id < static_cast<int>(BASE_HOTKEY_COUNT + (MAX_INPUT_HOTKEYS * 2))) {
+		size_t slot = static_cast<size_t>(action_id - static_cast<int>(BASE_HOTKEY_COUNT + MAX_INPUT_HOTKEYS));
+		send_card_index_to_program(slot, "fade_transition");
+		return;
+	}
+
 	switch (action_id) {
 	case 0:
 		toggle_ftb();
@@ -1288,7 +1438,7 @@ void on_save_callback(obs_data_t *save_data, bool saving, void *private_data)
 	if (!save_data)
 		return;
 
-	for (size_t i = 0; i < HOTKEY_SPECS.size(); ++i) {
+	for (size_t i = 0; i < HOTKEY_SPECS.size() && i < g_hotkeys.size(); ++i) {
 		if (g_hotkeys[i] == OBS_INVALID_HOTKEY_ID)
 			continue;
 
@@ -1342,11 +1492,10 @@ void update_card_states()
 			header_color = "#d97706";
 		}
 
-		if (card.header_btn) {
-			card.header_btn->setStyleSheet(
-				QString("QPushButton { background-color: %1; color: #ffffff; font-weight: 700;"
-					" text-align: left; padding: 3px 6px; border: none; }"
-					"QPushButton:hover { opacity: 0.92; }")
+		if (card.header_bar) {
+			card.header_bar->setStyleSheet(
+				QString("QFrame#vmixCardHeader { background-color: %1; border: none;"
+					" border-top-left-radius: 2px; border-top-right-radius: 2px; }")
 					.arg(header_color));
 		}
 
@@ -1436,7 +1585,8 @@ void reflow_input_grid(bool force)
 	}
 
 	QString query = g_search_box ? g_search_box->text().trimmed() : QString();
-	int visible_idx = 0;
+	std::vector<CardEntry *> visible_cards;
+	bool any_expanded = false;
 
 	for (auto &card : g_cards) {
 		if (!card.card_frame)
@@ -1464,14 +1614,93 @@ void reflow_input_grid(bool force)
 		}
 
 		if (matches) {
-			int row = visible_idx / cols;
-			int col = visible_idx % cols;
-			g_grid_layout->addWidget(card.card_frame, row, col);
-			card.card_frame->show();
-			++visible_idx;
+			visible_cards.push_back(&card);
+			if (!card.minimized) {
+				any_expanded = true;
+			}
 		} else {
+			if (card.preview_widget) {
+				card.preview_widget->destroy_display();
+			}
 			card.card_frame->hide();
 		}
+	}
+
+	if (!any_expanded) {
+		for (size_t idx = 0; idx < visible_cards.size(); ++idx) {
+			CardEntry *card = visible_cards[idx];
+			int row = static_cast<int>(idx) / cols;
+			int col = static_cast<int>(idx) % cols;
+			g_grid_layout->addWidget(card->card_frame, row, col, 1, 1, Qt::AlignTop);
+			card->card_frame->show();
+			card->card_frame->adjustSize();
+		}
+		return;
+	}
+
+	std::vector<std::vector<bool>> occ;
+	auto ensure_band = [&](size_t band) {
+		size_t needed = (band + 1) * 2;
+		while (occ.size() < needed) {
+			occ.emplace_back(static_cast<size_t>(cols), false);
+		}
+	};
+
+	for (CardEntry *card : visible_cards) {
+		if (!card->minimized) {
+			bool placed = false;
+			for (size_t band = 0; !placed; ++band) {
+				ensure_band(band);
+				for (int c = 0; c < cols; ++c) {
+					size_t cu = static_cast<size_t>(c);
+					if (!occ[band * 2][cu] && !occ[band * 2 + 1][cu]) {
+						occ[band * 2][cu] = true;
+						occ[band * 2 + 1][cu] = true;
+						g_grid_layout->addWidget(card->card_frame, static_cast<int>(band * 2),
+									 c, 2, 1, Qt::AlignTop);
+						placed = true;
+						break;
+					}
+				}
+			}
+			if (card->preview_widget) {
+				card->preview_widget->show();
+			}
+		} else {
+			bool placed = false;
+			for (size_t band = 0; band * 2 + 1 < occ.size() && !placed; ++band) {
+				for (int c = 0; c < cols; ++c) {
+					size_t cu = static_cast<size_t>(c);
+					if (occ[band * 2][cu] && !occ[band * 2 + 1][cu]) {
+						occ[band * 2 + 1][cu] = true;
+						g_grid_layout->addWidget(card->card_frame,
+									 static_cast<int>(band * 2 + 1), c, 1, 1,
+									 Qt::AlignTop);
+						placed = true;
+						break;
+					}
+				}
+			}
+			for (size_t band = 0; !placed; ++band) {
+				ensure_band(band);
+				for (int c = 0; c < cols; ++c) {
+					size_t cu = static_cast<size_t>(c);
+					if (!occ[band * 2][cu]) {
+						occ[band * 2][cu] = true;
+						g_grid_layout->addWidget(card->card_frame, static_cast<int>(band * 2),
+									 c, 1, 1, Qt::AlignTop);
+						placed = true;
+						break;
+					}
+				}
+			}
+			if (card->preview_widget) {
+				card->preview_widget->hide();
+			}
+		}
+
+		card->card_frame->show();
+		card->card_frame->adjustSize();
 	}
 }
 
@@ -1517,10 +1746,12 @@ void rebuild_input_grid()
 			continue;
 
 		std::string scene_name(raw_name);
+		bool is_minimized = (g_minimized_scenes.find(scene_name) != g_minimized_scenes.end());
 
 		auto *card = new QFrame(g_grid_content);
 		card->setFrameShape(QFrame::StyledPanel);
 		card->setFixedWidth(card_w);
+		card->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
 		card->setStyleSheet(
 			"QFrame { background-color: #161b22; border: 1px solid #2b3544; border-radius: 3px; }");
 
@@ -1528,20 +1759,50 @@ void rebuild_input_grid()
 		card_layout->setContentsMargins(0, 0, 0, 4);
 		card_layout->setSpacing(3);
 
+		auto *header_bar = new QFrame(card);
+		header_bar->setObjectName("vmixCardHeader");
+		auto *header_layout = new QHBoxLayout(header_bar);
+		header_layout->setContentsMargins(0, 0, 2, 0);
+		header_layout->setSpacing(0);
+
 		auto *header_btn = new QPushButton(
 			QString(" %1  %2").arg(static_cast<int>(i) + 1).arg(QString::fromUtf8(raw_name)),
-			card);
+			header_bar);
+		header_btn->setMinimumWidth(0);
+		header_btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 		header_btn->setCursor(Qt::PointingHandCursor);
+		header_btn->setStyleSheet(
+			"QPushButton { background-color: transparent; color: #ffffff; font-weight: 700;"
+			" text-align: left; padding: 3px 6px; border: none; }"
+			"QPushButton:hover { background-color: rgba(255, 255, 255, 0.08); }");
 		QObject::connect(header_btn, &QPushButton::clicked, [scene_name]() {
 			send_scene_to_preview(scene_name);
 		});
-		card_layout->addWidget(header_btn);
+
+		auto *min_btn = new QPushButton(is_minimized ? "+" : QString::fromUtf8("\xE2\x88\x92"), header_bar);
+		min_btn->setFixedSize(22, 22);
+		min_btn->setCursor(Qt::PointingHandCursor);
+		min_btn->setToolTip(is_minimized ? "Tampilkan preview kartu" : "Minimize kartu (hemat ruang)");
+		min_btn->setStyleSheet(
+			"QPushButton { background-color: transparent; color: #ffffff; font-weight: 700;"
+			" font-size: 12px; border: none; border-radius: 2px; padding: 0px; }"
+			"QPushButton:hover { background-color: rgba(0, 0, 0, 0.25); }");
+		QObject::connect(min_btn, &QPushButton::clicked, [scene_name]() {
+			toggle_card_minimized(scene_name);
+		});
+
+		header_layout->addWidget(header_btn, 1);
+		header_layout->addWidget(min_btn, 0);
+		card_layout->addWidget(header_bar);
 
 		auto *preview = new VmixPreviewWidget(
 			scene_name,
 			preview_h,
 			[scene_name]() { send_scene_to_preview(scene_name); },
 			card);
+		if (is_minimized) {
+			preview->hide();
+		}
 		card_layout->addWidget(preview);
 
 		auto *row1 = new QHBoxLayout();
@@ -1577,9 +1838,12 @@ void rebuild_input_grid()
 
 		CardEntry entry;
 		entry.scene_name = scene_name;
+		entry.minimized = is_minimized;
 		entry.card_frame = card;
-		entry.preview_widget = preview;
+		entry.header_bar = header_bar;
 		entry.header_btn = header_btn;
+		entry.min_btn = min_btn;
+		entry.preview_widget = preview;
 		entry.audio_btn = btn_audio;
 
 		for (size_t s = 0; s < 4; ++s) {
@@ -1662,6 +1926,25 @@ QWidget *create_input_grid_dock()
 	top_layout->addWidget(btn_ov);
 	top_layout->addWidget(search);
 	top_layout->addStretch();
+
+	const char *util_btn_style =
+		"QPushButton { background-color: #1e2631; color: #cbd5e1; border: 1px solid #334155;"
+		" border-radius: 2px; padding: 3px 7px; font-size: 10px; font-weight: 600; }"
+		"QPushButton:hover { background-color: #334155; }";
+
+	auto *btn_min_all = new QPushButton("Min All", top_bar);
+	btn_min_all->setToolTip("Minimize semua kartu input untuk menghemat ruang");
+	btn_min_all->setStyleSheet(util_btn_style);
+	QObject::connect(btn_min_all, &QPushButton::clicked, []() { set_all_cards_minimized(true); });
+
+	auto *btn_max_all = new QPushButton("Max All", top_bar);
+	btn_max_all->setToolTip("Tampilkan kembali preview semua kartu input");
+	btn_max_all->setStyleSheet(util_btn_style);
+	QObject::connect(btn_max_all, &QPushButton::clicked, []() { set_all_cards_minimized(false); });
+
+	top_layout->addWidget(btn_min_all);
+	top_layout->addWidget(btn_max_all);
+	top_layout->addSpacing(6);
 
 	const char *size_labels[3] = {"S", "M", "L"};
 	for (size_t i = 0; i < 3; ++i) {
@@ -1928,7 +2211,14 @@ bool obs_module_load(void)
 
 	QSettings settings("MultimaxxProduction", "OBSvMixUI");
 	g_size_mode = std::clamp(settings.value("card_size_mode", 1).toInt(), 0, 2);
+	const QStringList saved_min = settings.value("minimized_scenes").toStringList();
+	for (const QString &name : saved_min) {
+		if (!name.isEmpty()) {
+			g_minimized_scenes.insert(name.toUtf8().constData());
+		}
+	}
 
+	g_hotkeys.resize(HOTKEY_SPECS.size(), OBS_INVALID_HOTKEY_ID);
 	for (size_t i = 0; i < HOTKEY_SPECS.size(); ++i) {
 		g_hotkeys[i] = obs_hotkey_register_frontend(
 			HOTKEY_SPECS[i].id,
@@ -1948,12 +2238,12 @@ void obs_module_unload(void)
 {
 	obs_frontend_remove_event_callback(on_frontend_event, nullptr);
 	obs_frontend_remove_save_callback(on_save_callback, nullptr);
-	for (size_t i = 0; i < g_hotkeys.size(); ++i) {
-		if (g_hotkeys[i] != OBS_INVALID_HOTKEY_ID) {
-			obs_hotkey_unregister(g_hotkeys[i]);
-			g_hotkeys[i] = OBS_INVALID_HOTKEY_ID;
+	for (obs_hotkey_id id : g_hotkeys) {
+		if (id != OBS_INVALID_HOTKEY_ID) {
+			obs_hotkey_unregister(id);
 		}
 	}
+	g_hotkeys.clear();
 	cleanup_overlays_and_ftb();
 	obs_log(LOG_INFO, "plugin unloaded");
 }
