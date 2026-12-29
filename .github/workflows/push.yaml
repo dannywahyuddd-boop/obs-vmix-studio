@@ -51,8 +51,7 @@ jobs:
           if (-not $dll) {
             throw "obs-vmix-ui.dll tidak ditemukan di artifact Windows!"
           }
-          $parent1 = Split-Path$dll.DirectoryName -Parent
-          $pluginRoot = Split-Path$parent1 -Parent
+          Set-Variable -Name pluginRoot -Value $dll.Directory.Parent.Parent.FullName
           if (Test-Path (Join-Path $pluginRoot "bin")) {
             Copy-Item -Path "$pluginRoot\*" -Destination "dist\obs-vmix-ui\" -Recurse -Force
           } else {
@@ -63,7 +62,7 @@ jobs:
       - name: Build Windows Installer (.exe)
         shell: pwsh
         run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          Set-Variable -Name iscc -Value "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y
           }
@@ -92,19 +91,23 @@ jobs:
           if [[ "${RUNNER_DEBUG}" ]]; then set -x; fi
           shopt -s extglob
 
-          case "${GITHUB_REF_NAME}" in
-            ?(v)+([0-9]).+([0-9]).+([0-9]) )
-              echo 'validTag=true' >> $GITHUB_OUTPUT
-              echo 'prerelease=false' >> $GITHUB_OUTPUT
-              echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
-              ;;
-            ?(v)+([0-9]).+([0-9]).+([0-9])-@(beta|rc)*([0-9]) )
-              echo 'validTag=true' >> $GITHUB_OUTPUT
-              echo 'prerelease=true' >> $GITHUB_OUTPUT
-              echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
-              ;;
-            *) echo 'validTag=false' >> $GITHUB_OUTPUT ;;
-          esac
+          {
+            case "${GITHUB_REF_NAME}" in
+              ?(v)+([0-9]).+([0-9]).+([0-9]) )
+                echo 'validTag=true'
+                echo 'prerelease=false'
+                echo "tag=${GITHUB_REF_NAME}"
+                ;;
+              ?(v)+([0-9]).+([0-9]).+([0-9])-@(beta|rc)*([0-9]) )
+                echo 'validTag=true'
+                echo 'prerelease=true'
+                echo "tag=${GITHUB_REF_NAME}"
+                ;;
+              *)
+                echo 'validTag=false'
+                ;;
+            esac
+          } >> "$GITHUB_OUTPUT"
 
       - name: Download Build Artifacts 📥
         uses: actions/download-artifact@v4
@@ -137,11 +140,14 @@ jobs:
             echo ""
             echo '### SHA-256 Checksums'
             echo '```text'
-            for file in release-files/*; do
-              if [[ -f "${file}" ]]; then
-                echo "$(sha256sum "${file}" \vert{} cut -d " " -f 1)  ${file##*/}"
-              fi
-            done
+            (
+              cd release-files
+              for file in *.exe *.zip; do
+                if [[ -f "${file}" ]]; then
+                  sha256sum "${file}"
+                fi
+              done
+            )
             echo '```'
           } > RELEASE_NOTES.md
 
