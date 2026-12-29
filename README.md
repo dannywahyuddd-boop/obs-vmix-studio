@@ -81,4 +81,4 @@ Buka **Settings → Hotkeys**, ketik **`vMix:`** pada kotak **Filter**, lalu atu
 
 Proyek ini dirilis di bawah lisensi **GNU General Public License v2.0 (GPL-2.0)** — lihat file [LICENSE](LICENSE) untuk detail lengkap.
 
-Dikembangkan oleh **Multimaxx Production**.
+Dikembangkan oleh **maxxstream**.
