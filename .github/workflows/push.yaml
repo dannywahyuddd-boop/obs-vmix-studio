@@ -36,7 +36,7 @@ jobs:
       - name: Download Windows Plugin Artifact
         uses: actions/download-artifact@v4
         with:
-          pattern: '*-windows-x64-*'
+          pattern: '*-windows-x64*'
           path: downloaded-artifact
           merge-multiple: true
 
