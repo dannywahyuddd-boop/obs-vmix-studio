@@ -23,10 +23,12 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <QAction>
 #include <QCursor>
+#include <QDockWidget>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLayout>
 #include <QLineEdit>
 #include <QList>
 #include <QMainWindow>
@@ -60,8 +62,8 @@ namespace {
 
 constexpr uint32_t OVERLAY_CHANNELS[4] = {20, 21, 22, 23};
 constexpr uint32_t FTB_CHANNEL = 25;
-constexpr int CARD_WIDTHS[3] = {176, 212, 264};
-constexpr int PREVIEW_HEIGHTS[3] = {98, 118, 147};
+constexpr int CARD_WIDTHS[3] = {168, 208, 256};
+constexpr int PREVIEW_HEIGHTS[3] = {94, 117, 144};
 constexpr int DURATION_PRESETS[3] = {300, 500, 1000};
 
 class VmixPreviewWidget : public QWidget {
@@ -268,19 +270,25 @@ struct SceneItemInfo {
 	bool visible = true;
 };
 
+QPointer<QWidget> g_inputs_wrapper;
 QPointer<VmixGridScrollArea> g_grid_scroll;
 QPointer<QWidget> g_grid_content;
 QPointer<QGridLayout> g_grid_layout;
 QPointer<QLineEdit> g_search_box;
 QPointer<QPushButton> g_filter_all_btn;
 QPointer<QPushButton> g_filter_ov_btn;
+QPointer<QPushButton> g_studio_btn;
 std::array<QPointer<QPushButton>, 3> g_size_btns;
 std::array<QPointer<QPushButton>, 3> g_dur_btns;
 
+QPointer<QWidget> g_center_transition_panel;
 QPointer<QPushButton> g_ftb_btn;
 QPointer<QPushButton> g_stream_btn;
 QPointer<QPushButton> g_record_btn;
+QPointer<QLabel> g_clock_lbl;
+QPointer<QLabel> g_live_badge;
 std::array<QPointer<QPushButton>, 4> g_ov_status_btns;
+std::vector<QPointer<QWidget>> g_hidden_native_widgets;
 std::vector<CardEntry> g_cards;
 
 std::array<obs_source_t *, 4> g_overlay_transitions = {nullptr, nullptr, nullptr, nullptr};
@@ -291,35 +299,52 @@ obs_source_t *g_ftb_black = nullptr;
 bool g_ftb_active = false;
 bool g_shutting_down = false;
 bool g_filter_overlays_only = false;
+bool g_layout_proportioned = false;
 int g_size_mode = 1;
 int g_last_cols = 0;
 
 void update_card_states();
 void reflow_input_grid(bool force = false);
+void toggle_overlay_slot(size_t slot, const std::string &scene_name);
+void toggle_ftb();
+void trigger_obs_transition(const char *transition_id, const char *fallback_id = nullptr);
 
-void style_obs_studio_headers()
+bool layout_contains_widget(QLayout *layout, QWidget *target)
 {
-	if (g_shutting_down)
-		return;
+	if (!layout || !target)
+		return false;
 
-	auto *main_win = static_cast<QMainWindow *>(obs_frontend_get_main_window());
-	if (!main_win)
-		return;
-
-	const QList<QLabel *> labels = main_win->findChildren<QLabel *>();
-	for (QLabel *lbl : labels) {
-		if (!lbl || lbl->objectName().startsWith("vmix_"))
+	for (int i = 0; i < layout->count(); ++i) {
+		QLayoutItem *item = layout->itemAt(i);
+		if (!item)
 			continue;
+		if (QWidget *w = item->widget()) {
+			if (w == target || w->isAncestorOf(target))
+				return true;
+		} else if (QLayout *sub = item->layout()) {
+			if (layout_contains_widget(sub, target))
+				return true;
+		}
+	}
+	return false;
+}
 
-		const QString txt = lbl->text().trimmed();
-		if (txt == "Preview" || txt.startsWith("Preview:", Qt::CaseInsensitive)) {
-			lbl->setStyleSheet(
-				"QLabel { background-color: #d97706; color: #ffffff; font-weight: 700;"
-				" padding: 3px 10px; border-radius: 2px; }");
-		} else if (txt == "Program" || txt.startsWith("Program:", Qt::CaseInsensitive)) {
-			lbl->setStyleSheet(
-				"QLabel { background-color: #16a34a; color: #ffffff; font-weight: 700;"
-				" padding: 3px 10px; border-radius: 2px; }");
+void hide_widgets_in_layout(QLayout *layout)
+{
+	if (!layout)
+		return;
+
+	for (int i = 0; i < layout->count(); ++i) {
+		QLayoutItem *item = layout->itemAt(i);
+		if (!item)
+			continue;
+		if (QWidget *w = item->widget()) {
+			if (w != g_center_transition_panel) {
+				w->hide();
+				g_hidden_native_widgets.push_back(w);
+			}
+		} else if (QLayout *sub = item->layout()) {
+			hide_widgets_in_layout(sub);
 		}
 	}
 }
@@ -333,10 +358,324 @@ void update_duration_buttons()
 		bool selected = (current_ms == DURATION_PRESETS[i]);
 		g_dur_btns[i]->setStyleSheet(
 			selected ? "QPushButton { background-color: #2563eb; color: #ffffff; border: 1px solid #60a5fa;"
-				   " border-radius: 2px; padding: 3px 0px; font-size: 10px; font-weight: 700; }"
+				   " border-radius: 2px; padding: 2px 0px; font-size: 10px; font-weight: 700; }"
 				 : "QPushButton { background-color: #1e2631; color: #cbd5e1; border: 1px solid #334155;"
-				   " border-radius: 2px; padding: 3px 0px; font-size: 10px; font-weight: 700; }"
+				   " border-radius: 2px; padding: 2px 0px; font-size: 10px; font-weight: 700; }"
 				   "QPushButton:hover { background-color: #334155; }");
+	}
+}
+
+QWidget *create_center_transition_panel(QWidget *parent)
+{
+	auto *container = new QWidget(parent);
+	container->setObjectName("vmixCenterTransitionPanel");
+	container->setFixedWidth(128);
+	container->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+	container->setStyleSheet(
+		"QWidget#vmixCenterTransitionPanel { background-color: #131820;"
+		" border-left: 1px solid #2b3544; border-right: 1px solid #2b3544; }");
+
+	auto *outer = new QVBoxLayout(container);
+	outer->setContentsMargins(5, 6, 5, 6);
+	outer->setSpacing(5);
+
+	auto *mid_row = new QHBoxLayout();
+	mid_row->setContentsMargins(0, 0, 0, 0);
+	mid_row->setSpacing(5);
+
+	auto *btn_col = new QVBoxLayout();
+	btn_col->setContentsMargins(0, 0, 0, 0);
+	btn_col->setSpacing(4);
+
+	const char *btn_style =
+		"QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
+		" border-radius: 3px; padding: 5px 4px; font-size: 11px; font-weight: 700; }"
+		"QPushButton:hover { background-color: #334155; }"
+		"QPushButton:pressed { background-color: #2563eb; }";
+
+	auto add_btn = [&](const char *label) {
+		auto *btn = new QPushButton(label, container);
+		btn->setFixedHeight(27);
+		btn->setStyleSheet(btn_style);
+		btn_col->addWidget(btn);
+		return btn;
+	};
+
+	QPushButton *btn_quick = add_btn("Quick Play");
+	QPushButton *btn_cut = add_btn("Cut");
+	QPushButton *btn_fade = add_btn("Fade");
+	QPushButton *btn_wipe = add_btn("Wipe");
+	QPushButton *btn_ftb = add_btn("FTB");
+	g_ftb_btn = btn_ftb;
+
+	QObject::connect(btn_quick, &QPushButton::clicked, []() {
+		trigger_obs_transition("fade_transition");
+	});
+	QObject::connect(btn_cut, &QPushButton::clicked, []() {
+		trigger_obs_transition("cut_transition");
+	});
+	QObject::connect(btn_fade, &QPushButton::clicked, []() {
+		trigger_obs_transition("fade_transition");
+	});
+	QObject::connect(btn_wipe, &QPushButton::clicked, []() {
+		trigger_obs_transition("wipe_transition", "swipe_transition");
+	});
+	QObject::connect(btn_ftb, &QPushButton::clicked, []() { toggle_ftb(); });
+
+	auto *tbar_col = new QVBoxLayout();
+	tbar_col->setContentsMargins(0, 0, 0, 0);
+	tbar_col->setSpacing(2);
+
+	auto *tbar_lbl = new QLabel("T-BAR", container);
+	tbar_lbl->setObjectName("vmix_tbar_label");
+	tbar_lbl->setAlignment(Qt::AlignCenter);
+	tbar_lbl->setStyleSheet("color: #94a3b8; font-size: 9px; font-weight: 700;");
+	tbar_col->addWidget(tbar_lbl);
+
+	auto *tbar = new QSlider(Qt::Vertical, container);
+	tbar->setRange(0, 1023);
+	tbar->setValue(0);
+	tbar->setInvertedAppearance(true);
+	tbar->setMinimumHeight(110);
+	tbar->setFixedWidth(34);
+	tbar->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+	tbar->setToolTip("Tarik ke bawah untuk transisi manual");
+	tbar->setStyleSheet(
+		"QSlider::groove:vertical { background: #090c10; border: 1px solid #334155;"
+		" width: 8px; border-radius: 4px; }"
+		"QSlider::handle:vertical { background: #cbd5e1; border: 2px solid #475569;"
+		" height: 16px; width: 28px; margin: 0 -11px; border-radius: 3px; }"
+		"QSlider::handle:vertical:hover { background: #f8fafc; }"
+		"QSlider::handle:vertical:pressed { background: #3b82f6; border-color: #93c5fd; }");
+
+	QObject::connect(tbar, &QSlider::sliderPressed, []() {
+		if (!obs_frontend_preview_program_mode_active()) {
+			obs_frontend_set_preview_program_mode(true);
+		}
+	});
+	QObject::connect(tbar, &QSlider::sliderMoved, [](int val) {
+		obs_frontend_set_tbar_position(val);
+	});
+	QObject::connect(tbar, &QSlider::sliderReleased, [tbar]() {
+		obs_frontend_release_tbar();
+		tbar->blockSignals(true);
+		tbar->setValue(0);
+		tbar->blockSignals(false);
+	});
+	tbar_col->addWidget(tbar, 1, Qt::AlignHCenter);
+
+	mid_row->addLayout(btn_col, 1);
+	mid_row->addLayout(tbar_col, 0);
+	outer->addLayout(mid_row);
+
+	auto *dur_row = new QHBoxLayout();
+	dur_row->setSpacing(3);
+	const char *dur_labels[3] = {"300ms", "500ms", "1s"};
+	for (size_t i = 0; i < 3; ++i) {
+		auto *btn = new QPushButton(dur_labels[i], container);
+		btn->setFixedHeight(22);
+		int ms = DURATION_PRESETS[i];
+		btn->setToolTip(QString("Atur durasi transisi OBS ke %1 ms").arg(ms));
+		QObject::connect(btn, &QPushButton::clicked, [ms]() {
+			obs_frontend_set_transition_duration(ms);
+			update_duration_buttons();
+		});
+		dur_row->addWidget(btn);
+		g_dur_btns[i] = btn;
+	}
+	outer->addLayout(dur_row);
+
+	auto *ov_lbl = new QLabel("OVERLAY", container);
+	ov_lbl->setObjectName("vmix_ov_label");
+	ov_lbl->setAlignment(Qt::AlignCenter);
+	ov_lbl->setStyleSheet("color: #64748b; font-size: 9px; font-weight: 700;");
+	outer->addWidget(ov_lbl);
+
+	auto *ov_row = new QHBoxLayout();
+	ov_row->setSpacing(3);
+	for (size_t s = 0; s < 4; ++s) {
+		auto *btn = new QPushButton(QString::number(static_cast<int>(s) + 1), container);
+		btn->setFixedHeight(22);
+		btn->setToolTip(QString("Klik untuk mematikan Overlay %1").arg(static_cast<int>(s) + 1));
+		QObject::connect(btn, &QPushButton::clicked, [s]() { toggle_overlay_slot(s, ""); });
+		ov_row->addWidget(btn);
+		g_ov_status_btns[s] = btn;
+	}
+	outer->addLayout(ov_row);
+
+	outer->addStretch(1);
+
+	auto *clock_lbl = new QLabel(QTime::currentTime().toString("HH:mm:ss"), container);
+	clock_lbl->setObjectName("vmix_clock_label");
+	clock_lbl->setAlignment(Qt::AlignCenter);
+	clock_lbl->setStyleSheet(
+		"background-color: #090c10; color: #22c55e; border: 1px solid #2b3544;"
+		" border-radius: 3px; font-family: Consolas, monospace; font-size: 13px;"
+		" font-weight: 700; padding: 4px;");
+	outer->addWidget(clock_lbl);
+	g_clock_lbl = clock_lbl;
+
+	auto *live_badge = new QLabel("OFF AIR", container);
+	live_badge->setObjectName("vmix_live_badge");
+	live_badge->setAlignment(Qt::AlignCenter);
+	live_badge->setStyleSheet(
+		"background-color: #1e293b; color: #94a3b8; border-radius: 3px;"
+		" font-size: 11px; font-weight: 700; padding: 3px;");
+	outer->addWidget(live_badge);
+	g_live_badge = live_badge;
+
+	update_duration_buttons();
+	return container;
+}
+
+void install_center_transition_panel()
+{
+	if (g_shutting_down)
+		return;
+
+	if (!obs_frontend_preview_program_mode_active()) {
+		if (g_center_transition_panel) {
+			g_center_transition_panel->hide();
+		}
+		return;
+	}
+
+	auto *main_win = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	if (!main_win)
+		return;
+
+	QLabel *preview_lbl = nullptr;
+	QLabel *program_lbl = nullptr;
+
+	const QList<QLabel *> labels = main_win->findChildren<QLabel *>();
+	for (QLabel *lbl : labels) {
+		if (!lbl || lbl->objectName().startsWith("vmix_"))
+			continue;
+
+		const QString txt = lbl->text().trimmed();
+		if (txt == "Preview" || txt.startsWith("Preview:", Qt::CaseInsensitive)) {
+			preview_lbl = lbl;
+			lbl->setStyleSheet(
+				"QLabel { background-color: #d97706; color: #ffffff; font-weight: 700;"
+				" font-size: 12px; padding: 2px 8px; border-radius: 2px; }");
+		} else if (txt == "Program" || txt.startsWith("Program:", Qt::CaseInsensitive)) {
+			program_lbl = lbl;
+			lbl->setStyleSheet(
+				"QLabel { background-color: #16a34a; color: #ffffff; font-weight: 700;"
+				" font-size: 12px; padding: 2px 8px; border-radius: 2px; }");
+		}
+	}
+
+	if (!preview_lbl || !program_lbl)
+		return;
+
+	QHBoxLayout *studio_hbox = nullptr;
+	int preview_idx = -1;
+	int program_idx = -1;
+
+	const QList<QHBoxLayout *> hboxes = main_win->findChildren<QHBoxLayout *>();
+	for (QHBoxLayout *hb : hboxes) {
+		if (!hb)
+			continue;
+		int p_idx = -1;
+		int g_idx = -1;
+		for (int i = 0; i < hb->count(); ++i) {
+			QLayoutItem *item = hb->itemAt(i);
+			if (!item)
+				continue;
+			bool has_prev = false;
+			bool has_prog = false;
+			if (QWidget *w = item->widget()) {
+				has_prev = (w == preview_lbl || w->isAncestorOf(preview_lbl));
+				has_prog = (w == program_lbl || w->isAncestorOf(program_lbl));
+			} else if (QLayout *sub = item->layout()) {
+				has_prev = layout_contains_widget(sub, preview_lbl);
+				has_prog = layout_contains_widget(sub, program_lbl);
+			}
+			if (has_prev)
+				p_idx = i;
+			if (has_prog)
+				g_idx = i;
+		}
+		if (p_idx != -1 && g_idx != -1 && p_idx != g_idx) {
+			studio_hbox = hb;
+			preview_idx = p_idx;
+			program_idx = g_idx;
+			break;
+		}
+	}
+
+	if (!studio_hbox)
+		return;
+
+	int left_idx = std::min(preview_idx, program_idx);
+	int right_idx = std::max(preview_idx, program_idx);
+
+	for (int i = left_idx + 1; i < right_idx; ++i) {
+		QLayoutItem *item = studio_hbox->itemAt(i);
+		if (!item)
+			continue;
+		if (QWidget *w = item->widget()) {
+			if (w != g_center_transition_panel) {
+				w->hide();
+				g_hidden_native_widgets.push_back(w);
+				studio_hbox->setStretch(i, 0);
+			}
+		} else if (QLayout *sub = item->layout()) {
+			hide_widgets_in_layout(sub);
+			studio_hbox->setStretch(i, 0);
+		}
+	}
+
+	if (!g_center_transition_panel) {
+		g_center_transition_panel = create_center_transition_panel(studio_hbox->parentWidget());
+	}
+
+	int cur_idx = studio_hbox->indexOf(g_center_transition_panel);
+	if (cur_idx == -1) {
+		studio_hbox->insertWidget(right_idx, g_center_transition_panel);
+	}
+	g_center_transition_panel->show();
+
+	for (int i = 0; i < studio_hbox->count(); ++i) {
+		QLayoutItem *item = studio_hbox->itemAt(i);
+		if (!item)
+			continue;
+		QWidget *w = item->widget();
+		if (w == g_center_transition_panel) {
+			studio_hbox->setStretch(i, 0);
+		} else if ((w && (w == preview_lbl || w->isAncestorOf(preview_lbl) || w == program_lbl ||
+				  w->isAncestorOf(program_lbl))) ||
+			   (item->layout() && (layout_contains_widget(item->layout(), preview_lbl) ||
+					       layout_contains_widget(item->layout(), program_lbl)))) {
+			studio_hbox->setStretch(i, 1);
+		} else {
+			studio_hbox->setStretch(i, 0);
+		}
+	}
+}
+
+void apply_proportional_dock_size()
+{
+	if (g_shutting_down || g_layout_proportioned || !g_inputs_wrapper)
+		return;
+
+	auto *main_win = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	if (!main_win || main_win->height() < 500)
+		return;
+
+	QDockWidget *inputs_dock = nullptr;
+	for (QWidget *p = g_inputs_wrapper->parentWidget(); p; p = p->parentWidget()) {
+		if (auto *dw = qobject_cast<QDockWidget *>(p)) {
+			inputs_dock = dw;
+			break;
+		}
+	}
+
+	if (inputs_dock && !inputs_dock->isFloating()) {
+		int target_h = std::clamp(static_cast<int>(main_win->height() * 0.42), 250, 420);
+		main_win->resizeDocks({inputs_dock}, {target_h}, Qt::Vertical);
+		g_layout_proportioned = true;
 	}
 }
 
@@ -554,7 +893,7 @@ bool select_transition_by_id(const char *transition_id)
 	return found;
 }
 
-void trigger_obs_transition(const char *transition_id, const char *fallback_id = nullptr)
+void trigger_obs_transition(const char *transition_id, const char *fallback_id)
 {
 	if (!obs_frontend_preview_program_mode_active()) {
 		obs_frontend_set_preview_program_mode(true);
@@ -748,6 +1087,8 @@ void update_card_states()
 	if (g_shutting_down)
 		return;
 
+	install_center_transition_panel();
+
 	std::string program_name;
 	if (obs_source_t *prog = obs_frontend_get_current_scene()) {
 		const char *n = obs_source_get_name(prog);
@@ -780,7 +1121,7 @@ void update_card_states()
 		if (card.header_btn) {
 			card.header_btn->setStyleSheet(
 				QString("QPushButton { background-color: %1; color: #ffffff; font-weight: 700;"
-					" text-align: left; padding: 4px 6px; border: none; }"
+					" text-align: left; padding: 3px 6px; border: none; }"
 					"QPushButton:hover { opacity: 0.92; }")
 					.arg(header_color));
 		}
@@ -825,22 +1166,30 @@ void update_card_states()
 		bool active = !g_overlay_scenes[s].empty();
 		g_ov_status_btns[s]->setStyleSheet(
 			active ? "QPushButton { background-color: #16a34a; color: #ffffff; border: 1px solid #4ade80;"
-				 " border-radius: 2px; padding: 3px 0px; font-weight: 700; }"
+				 " border-radius: 2px; padding: 2px 0px; font-size: 10px; font-weight: 700; }"
 			       : "QPushButton { background-color: #1e2631; color: #94a3b8; border: 1px solid #334155;"
-				 " border-radius: 2px; padding: 3px 0px; font-weight: 700; }");
+				 " border-radius: 2px; padding: 2px 0px; font-size: 10px; font-weight: 700; }");
 	}
 
 	if (g_ftb_btn) {
 		g_ftb_btn->setStyleSheet(
 			g_ftb_active
 				? "QPushButton { background-color: #dc2626; color: #ffffff; border: 1px solid #f87171;"
-				  " border-radius: 3px; padding: 6px 4px; font-weight: 700; }"
+				  " border-radius: 3px; padding: 5px 4px; font-size: 11px; font-weight: 700; }"
 				: "QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
-				  " border-radius: 3px; padding: 6px 4px; font-weight: 700; }"
+				  " border-radius: 3px; padding: 5px 4px; font-size: 11px; font-weight: 700; }"
 				  "QPushButton:hover { background-color: #334155; }");
 	}
 
-	style_obs_studio_headers();
+	if (g_studio_btn) {
+		bool studio = obs_frontend_preview_program_mode_active();
+		g_studio_btn->setStyleSheet(
+			studio ? "QPushButton { background-color: #1e3a5f; color: #ffffff; border: 1px solid #3b82f6;"
+				 " border-radius: 3px; padding: 4px 10px; font-weight: 700; }"
+			       : "QPushButton { background-color: #232c38; color: #cbd5e1; border: 1px solid #354254;"
+				 " border-radius: 3px; padding: 4px 10px; font-weight: 700; }");
+	}
+
 	update_duration_buttons();
 }
 
@@ -1038,195 +1387,13 @@ void rebuild_input_grid()
 	update_card_states();
 }
 
-QWidget *create_transition_dock()
-{
-	auto *container = new QWidget();
-	container->setObjectName("vmixTransitionDock");
-	container->setMinimumWidth(108);
-	container->setStyleSheet("QWidget#vmixTransitionDock { background-color: #131820; }");
-
-	auto *layout = new QVBoxLayout(container);
-	layout->setContentsMargins(6, 6, 6, 6);
-	layout->setSpacing(5);
-
-	const char *btn_style =
-		"QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
-		" border-radius: 3px; padding: 6px 4px; font-weight: 700; }"
-		"QPushButton:hover { background-color: #334155; }"
-		"QPushButton:pressed { background-color: #2563eb; }";
-
-	auto add_btn = [&](const char *label) {
-		auto *btn = new QPushButton(label, container);
-		btn->setStyleSheet(btn_style);
-		layout->addWidget(btn);
-		return btn;
-	};
-
-	QPushButton *btn_quick = add_btn("Quick Play");
-	QPushButton *btn_cut = add_btn("Cut");
-	QPushButton *btn_fade = add_btn("Fade");
-	QPushButton *btn_wipe = add_btn("Wipe");
-	QPushButton *btn_ftb = add_btn("FTB");
-	g_ftb_btn = btn_ftb;
-
-	QObject::connect(btn_quick, &QPushButton::clicked, []() {
-		trigger_obs_transition("fade_transition");
-	});
-	QObject::connect(btn_cut, &QPushButton::clicked, []() {
-		trigger_obs_transition("cut_transition");
-	});
-	QObject::connect(btn_fade, &QPushButton::clicked, []() {
-		trigger_obs_transition("fade_transition");
-	});
-	QObject::connect(btn_wipe, &QPushButton::clicked, []() {
-		trigger_obs_transition("wipe_transition", "swipe_transition");
-	});
-	QObject::connect(btn_ftb, &QPushButton::clicked, []() { toggle_ftb(); });
-
-	auto *dur_row = new QHBoxLayout();
-	dur_row->setSpacing(3);
-	const char *dur_labels[3] = {"300ms", "500ms", "1s"};
-	for (size_t i = 0; i < 3; ++i) {
-		auto *btn = new QPushButton(dur_labels[i], container);
-		int ms = DURATION_PRESETS[i];
-		btn->setToolTip(QString("Atur durasi transisi OBS ke %1 ms").arg(ms));
-		QObject::connect(btn, &QPushButton::clicked, [ms]() {
-			obs_frontend_set_transition_duration(ms);
-			update_duration_buttons();
-		});
-		dur_row->addWidget(btn);
-		g_dur_btns[i] = btn;
-	}
-	layout->addLayout(dur_row);
-
-	auto *ov_row = new QHBoxLayout();
-	ov_row->setSpacing(3);
-	for (size_t s = 0; s < 4; ++s) {
-		auto *btn = new QPushButton(QString::number(static_cast<int>(s) + 1), container);
-		btn->setToolTip(QString("Klik untuk mematikan Overlay %1").arg(static_cast<int>(s) + 1));
-		QObject::connect(btn, &QPushButton::clicked, [s]() { toggle_overlay_slot(s, ""); });
-		ov_row->addWidget(btn);
-		g_ov_status_btns[s] = btn;
-	}
-	layout->addLayout(ov_row);
-
-	auto *tbar_lbl = new QLabel("T-BAR", container);
-	tbar_lbl->setObjectName("vmix_tbar_label");
-	tbar_lbl->setAlignment(Qt::AlignCenter);
-	tbar_lbl->setStyleSheet("color: #94a3b8; font-size: 10px; font-weight: 700; padding-top: 2px;");
-	layout->addWidget(tbar_lbl);
-
-	auto *tbar_row = new QHBoxLayout();
-	auto *tbar = new QSlider(Qt::Vertical, container);
-	tbar->setRange(0, 1023);
-	tbar->setValue(0);
-	tbar->setInvertedAppearance(true);
-	tbar->setFixedHeight(104);
-	tbar->setFixedWidth(44);
-	tbar->setToolTip("Tarik ke bawah untuk transisi manual (Studio Mode)");
-	tbar->setStyleSheet(
-		"QSlider::groove:vertical { background: #090c10; border: 1px solid #334155;"
-		" width: 10px; border-radius: 4px; }"
-		"QSlider::handle:vertical { background: #cbd5e1; border: 2px solid #475569;"
-		" height: 18px; width: 34px; margin: 0 -13px; border-radius: 3px; }"
-		"QSlider::handle:vertical:hover { background: #f8fafc; }"
-		"QSlider::handle:vertical:pressed { background: #3b82f6; border-color: #93c5fd; }");
-
-	QObject::connect(tbar, &QSlider::sliderPressed, []() {
-		if (!obs_frontend_preview_program_mode_active()) {
-			obs_frontend_set_preview_program_mode(true);
-		}
-	});
-	QObject::connect(tbar, &QSlider::sliderMoved, [](int val) {
-		obs_frontend_set_tbar_position(val);
-	});
-	QObject::connect(tbar, &QSlider::sliderReleased, [tbar]() {
-		obs_frontend_release_tbar();
-		tbar->blockSignals(true);
-		tbar->setValue(0);
-		tbar->blockSignals(false);
-	});
-
-	tbar_row->addStretch();
-	tbar_row->addWidget(tbar);
-	tbar_row->addStretch();
-	layout->addLayout(tbar_row);
-
-	QPushButton *btn_studio = add_btn("Studio Mode");
-	QObject::connect(btn_studio, &QPushButton::clicked, []() {
-		bool active = obs_frontend_preview_program_mode_active();
-		obs_frontend_set_preview_program_mode(!active);
-	});
-
-	auto *clock_lbl = new QLabel(QTime::currentTime().toString("HH:mm:ss"), container);
-	clock_lbl->setObjectName("vmix_clock_label");
-	clock_lbl->setAlignment(Qt::AlignCenter);
-	clock_lbl->setStyleSheet(
-		"background-color: #090c10; color: #22c55e; border: 1px solid #2b3544;"
-		" border-radius: 3px; font-family: Consolas, monospace; font-size: 14px;"
-		" font-weight: 700; padding: 5px;");
-	layout->addWidget(clock_lbl);
-
-	auto *live_badge = new QLabel("OFF AIR", container);
-	live_badge->setObjectName("vmix_live_badge");
-	live_badge->setAlignment(Qt::AlignCenter);
-	live_badge->setStyleSheet(
-		"background-color: #1e293b; color: #94a3b8; border-radius: 3px; font-weight: 700; padding: 4px;");
-	layout->addWidget(live_badge);
-
-	auto *timer = new QTimer(container);
-	QObject::connect(timer, &QTimer::timeout, [clock_lbl, live_badge]() {
-		clock_lbl->setText(QTime::currentTime().toString("HH:mm:ss"));
-		bool streaming = obs_frontend_streaming_active();
-		bool recording = obs_frontend_recording_active();
-
-		if (g_stream_btn) {
-			g_stream_btn->setText(streaming ? "STOP STREAM" : "Stream");
-			g_stream_btn->setStyleSheet(
-				streaming ? "QPushButton { background-color: #dc2626; color: #ffffff; border: 1px solid #f87171;"
-					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }"
-					  : "QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
-					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }");
-		}
-		if (g_record_btn) {
-			g_record_btn->setText(recording ? "STOP REC" : "Record");
-			g_record_btn->setStyleSheet(
-				recording ? "QPushButton { background-color: #d97706; color: #ffffff; border: 1px solid #fbbf24;"
-					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }"
-					  : "QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
-					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }");
-		}
-
-		if (streaming && recording) {
-			live_badge->setText("LIVE + REC");
-			live_badge->setStyleSheet(
-				"background-color: #dc2626; color: #ffffff; border-radius: 3px; font-weight: 700; padding: 4px;");
-		} else if (streaming) {
-			live_badge->setText("LIVE");
-			live_badge->setStyleSheet(
-				"background-color: #dc2626; color: #ffffff; border-radius: 3px; font-weight: 700; padding: 4px;");
-		} else if (recording) {
-			live_badge->setText("REC");
-			live_badge->setStyleSheet(
-				"background-color: #d97706; color: #ffffff; border-radius: 3px; font-weight: 700; padding: 4px;");
-		} else {
-			live_badge->setText("OFF AIR");
-			live_badge->setStyleSheet(
-				"background-color: #1e293b; color: #94a3b8; border-radius: 3px; font-weight: 700; padding: 4px;");
-		}
-	});
-	timer->start(500);
-
-	layout->addStretch();
-	update_duration_buttons();
-	return container;
-}
-
 QWidget *create_input_grid_dock()
 {
 	auto *wrapper = new QWidget();
 	wrapper->setObjectName("vmixInputGridDock");
+	wrapper->setMinimumHeight(220);
 	wrapper->setStyleSheet("QWidget#vmixInputGridDock { background-color: #0f1318; }");
+	g_inputs_wrapper = wrapper;
 
 	auto *outer = new QVBoxLayout(wrapper);
 	outer->setContentsMargins(0, 0, 0, 0);
@@ -1235,7 +1402,7 @@ QWidget *create_input_grid_dock()
 	auto *top_bar = new QFrame(wrapper);
 	top_bar->setStyleSheet("QFrame { background-color: #131820; border-bottom: 1px solid #2b3544; }");
 	auto *top_layout = new QHBoxLayout(top_bar);
-	top_layout->setContentsMargins(6, 4, 6, 4);
+	top_layout->setContentsMargins(6, 3, 6, 3);
 	top_layout->setSpacing(4);
 
 	auto *btn_all = new QPushButton("All", top_bar);
@@ -1348,17 +1515,84 @@ QWidget *create_input_grid_dock()
 	});
 	g_stream_btn = btn_stream;
 
+	auto *btn_studio = new QPushButton("Studio Mode", bar);
+	btn_studio->setStyleSheet(bar_btn_style);
+	QObject::connect(btn_studio, &QPushButton::clicked, []() {
+		bool active = obs_frontend_preview_program_mode_active();
+		obs_frontend_set_preview_program_mode(!active);
+	});
+	g_studio_btn = btn_studio;
+
 	auto *btn_refresh = new QPushButton("Refresh Inputs", bar);
 	btn_refresh->setStyleSheet(bar_btn_style);
-	QObject::connect(btn_refresh, &QPushButton::clicked, []() { rebuild_input_grid(); });
+	QObject::connect(btn_refresh, &QPushButton::clicked, []() {
+		install_center_transition_panel();
+		rebuild_input_grid();
+	});
 
 	bar_layout->addWidget(btn_add);
 	bar_layout->addWidget(btn_rec);
 	bar_layout->addWidget(btn_stream);
+	bar_layout->addWidget(btn_studio);
 	bar_layout->addStretch();
 	bar_layout->addWidget(btn_refresh);
 
 	outer->addWidget(bar);
+
+	auto *timer = new QTimer(wrapper);
+	QObject::connect(timer, &QTimer::timeout, []() {
+		if (g_shutting_down)
+			return;
+
+		if (g_clock_lbl) {
+			g_clock_lbl->setText(QTime::currentTime().toString("HH:mm:ss"));
+		}
+
+		bool streaming = obs_frontend_streaming_active();
+		bool recording = obs_frontend_recording_active();
+
+		if (g_stream_btn) {
+			g_stream_btn->setText(streaming ? "STOP STREAM" : "Stream");
+			g_stream_btn->setStyleSheet(
+				streaming ? "QPushButton { background-color: #dc2626; color: #ffffff; border: 1px solid #f87171;"
+					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }"
+					  : "QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
+					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }");
+		}
+		if (g_record_btn) {
+			g_record_btn->setText(recording ? "STOP REC" : "Record");
+			g_record_btn->setStyleSheet(
+				recording ? "QPushButton { background-color: #d97706; color: #ffffff; border: 1px solid #fbbf24;"
+					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }"
+					  : "QPushButton { background-color: #232c38; color: #f1f5f9; border: 1px solid #354254;"
+					    " border-radius: 3px; padding: 4px 10px; font-weight: 700; }");
+		}
+		if (g_live_badge) {
+			if (streaming && recording) {
+				g_live_badge->setText("LIVE + REC");
+				g_live_badge->setStyleSheet(
+					"background-color: #dc2626; color: #ffffff; border-radius: 3px;"
+					" font-size: 11px; font-weight: 700; padding: 3px;");
+			} else if (streaming) {
+				g_live_badge->setText("LIVE");
+				g_live_badge->setStyleSheet(
+					"background-color: #dc2626; color: #ffffff; border-radius: 3px;"
+					" font-size: 11px; font-weight: 700; padding: 3px;");
+			} else if (recording) {
+				g_live_badge->setText("REC");
+				g_live_badge->setStyleSheet(
+					"background-color: #d97706; color: #ffffff; border-radius: 3px;"
+					" font-size: 11px; font-weight: 700; padding: 3px;");
+			} else {
+				g_live_badge->setText("OFF AIR");
+				g_live_badge->setStyleSheet(
+					"background-color: #1e293b; color: #94a3b8; border-radius: 3px;"
+					" font-size: 11px; font-weight: 700; padding: 3px;");
+			}
+		}
+	});
+	timer->start(500);
+
 	update_toolbar_buttons();
 	return wrapper;
 }
@@ -1369,6 +1603,25 @@ void on_frontend_event(enum obs_frontend_event event, void *private_data)
 
 	switch (event) {
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
+		if (g_grid_content && !g_shutting_down) {
+			QPointer<QWidget> target = g_grid_content;
+			QMetaObject::invokeMethod(
+				target,
+				[]() {
+					rebuild_input_grid();
+					QTimer::singleShot(150, []() {
+						install_center_transition_panel();
+						update_card_states();
+					});
+					QTimer::singleShot(400, []() {
+						install_center_transition_panel();
+						apply_proportional_dock_size();
+						reflow_input_grid(true);
+					});
+				},
+				Qt::QueuedConnection);
+		}
+		break;
 	case OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED:
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
 		if (g_grid_content && !g_shutting_down) {
@@ -1379,10 +1632,36 @@ void on_frontend_event(enum obs_frontend_event event, void *private_data)
 				Qt::QueuedConnection);
 		}
 		break;
+	case OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED:
+		if (g_grid_content && !g_shutting_down) {
+			QPointer<QWidget> target = g_grid_content;
+			QMetaObject::invokeMethod(
+				target,
+				[]() {
+					QTimer::singleShot(80, []() {
+						install_center_transition_panel();
+						update_card_states();
+					});
+				},
+				Qt::QueuedConnection);
+		}
+		break;
+	case OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED:
+		if (g_grid_content && !g_shutting_down) {
+			QPointer<QWidget> target = g_grid_content;
+			QMetaObject::invokeMethod(
+				target,
+				[]() {
+					if (g_center_transition_panel) {
+						g_center_transition_panel->hide();
+					}
+					update_card_states();
+				},
+				Qt::QueuedConnection);
+		}
+		break;
 	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
 	case OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED:
-	case OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED:
-	case OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED:
 	case OBS_FRONTEND_EVENT_TRANSITION_DURATION_CHANGED:
 		if (g_grid_content && !g_shutting_down) {
 			QPointer<QWidget> target = g_grid_content;
@@ -1400,9 +1679,15 @@ void on_frontend_event(enum obs_frontend_event event, void *private_data)
 		g_shutting_down = true;
 		cleanup_overlays_and_ftb();
 		clear_input_grid_immediately();
+		if (g_center_transition_panel) {
+			delete g_center_transition_panel;
+			g_center_transition_panel = nullptr;
+		}
+		g_hidden_native_widgets.clear();
 		g_grid_content = nullptr;
 		g_grid_layout = nullptr;
 		g_grid_scroll = nullptr;
+		g_inputs_wrapper = nullptr;
 		break;
 	default:
 		break;
@@ -1415,7 +1700,6 @@ bool obs_module_load(void)
 {
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 
-	obs_frontend_add_dock_by_id("vmix_transition_dock", "vMix Transitions", create_transition_dock());
 	obs_frontend_add_dock_by_id("vmix_input_grid_dock", "vMix Inputs", create_input_grid_dock());
 	obs_frontend_add_event_callback(on_frontend_event, nullptr);
 
