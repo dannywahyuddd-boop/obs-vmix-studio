@@ -25,6 +25,56 @@ jobs:
     permissions:
       contents: read
 
+  windows-installer:
+    name: Package Windows Installer (.exe) 📦
+    needs: build-project
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows Plugin Artifact
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '*-windows-x64-*'
+          path: downloaded-artifact
+          merge-multiple: true
+
+      - name: Prepare Files for Inno Setup
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\obs-vmix-ui | Out-Null
+          Get-ChildItem -Path downloaded-artifact -Filter "*.zip" -Recurse | ForEach-Object {
+            Expand-Archive -Path $_.FullName -DestinationPath downloaded-artifact\extracted -Force
+          }
+          $dll = Get-ChildItem -Path downloaded-artifact -Filter "obs-vmix-ui.dll" -Recurse | Select-Object -First 1
+          if (-not $dll) {
+            throw "obs-vmix-ui.dll tidak ditemukan di artifact Windows!"
+          }
+          $parent1 = Split-Path $dll.DirectoryName -Parent
+          $pluginRoot = Split-Path $parent1 -Parent
+          if (Test-Path (Join-Path $pluginRoot "bin")) {
+            Copy-Item -Path "$pluginRoot\*" -Destination "dist\obs-vmix-ui\" -Recurse -Force
+          } else {
+            New-Item -ItemType Directory -Force -Path dist\obs-vmix-ui\bin\64bit | Out-Null
+            Copy-Item -Path $dll.FullName -Destination "dist\obs-vmix-ui\bin\64bit\" -Force
+          }
+
+      - name: Build Windows Installer (.exe)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+          }
+          & $iscc "installer\obs-vmix-setup.iss"
+
+      - name: Upload Windows Setup (.exe)
+        uses: actions/upload-artifact@v4
+        with:
+          name: OBS-vMix-Studio-Setup-Windows-x64
+          path: installer/output/*.exe
+
   create-release:
     name: Create Release 🛫
     if: github.ref_type == 'tag'
