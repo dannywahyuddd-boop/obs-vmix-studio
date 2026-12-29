@@ -1,5 +1,5 @@
 #define MyAppName "OBS vMix Studio UI"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "Multimaxx Production"
 #define MyAppURL "https://github.com/dannywahyuddd-boop/obs-vmix-studio"
 
