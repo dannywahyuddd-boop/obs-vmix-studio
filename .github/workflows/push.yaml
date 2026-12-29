@@ -51,8 +51,8 @@ jobs:
           if (-not $dll) {
             throw "obs-vmix-ui.dll tidak ditemukan di artifact Windows!"
           }
-          $parent1 = Split-Path $dll.DirectoryName -Parent
-          $pluginRoot = Split-Path $parent1 -Parent
+          $parent1 = Split-Path$dll.DirectoryName -Parent
+          $pluginRoot = Split-Path$parent1 -Parent
           if (Test-Path (Join-Path $pluginRoot "bin")) {
             Copy-Item -Path "$pluginRoot\*" -Destination "dist\obs-vmix-ui\" -Recurse -Force
           } else {
@@ -79,7 +79,9 @@ jobs:
     name: Create Release 🛫
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
-    needs: build-project
+    needs:
+      - build-project
+      - windows-installer
     defaults:
       run:
         shell: bash
@@ -87,20 +89,19 @@ jobs:
       - name: Check Release Tag ☑️
         id: check
         run: |
-          : Check Release Tag ☑️
           if [[ "${RUNNER_DEBUG}" ]]; then set -x; fi
           shopt -s extglob
 
           case "${GITHUB_REF_NAME}" in
-            +([0-9]).+([0-9]).+([0-9]) )
+            ?(v)+([0-9]).+([0-9]).+([0-9]) )
               echo 'validTag=true' >> $GITHUB_OUTPUT
               echo 'prerelease=false' >> $GITHUB_OUTPUT
-              echo "version=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
+              echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
               ;;
-            +([0-9]).+([0-9]).+([0-9])-@(beta|rc)*([0-9]) )
+            ?(v)+([0-9]).+([0-9]).+([0-9])-@(beta|rc)*([0-9]) )
               echo 'validTag=true' >> $GITHUB_OUTPUT
               echo 'prerelease=true' >> $GITHUB_OUTPUT
-              echo "version=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
+              echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
               ;;
             *) echo 'validTag=false' >> $GITHUB_OUTPUT ;;
           esac
@@ -108,62 +109,51 @@ jobs:
       - name: Download Build Artifacts 📥
         uses: actions/download-artifact@v4
         if: fromJSON(steps.check.outputs.validTag)
-        id: download
-
-      - name: Rename Files 🏷️
-        if: fromJSON(steps.check.outputs.validTag)
-        run: |
-          : Rename Files 🏷️
-          if [[ "${RUNNER_DEBUG}" ]]; then set -x; fi
-          shopt -s extglob
-          shopt -s nullglob
-
-          root_dir="$(pwd)"
-          commit_hash="${GITHUB_SHA:0:9}"
-
-          variants=(
-            'windows-x64;zip|exe'
-            'macos-universal;tar.xz|pkg'
-            'ubuntu-24.04-x86_64;tar.xz|deb|ddeb'
-            'sources;tar.xz'
-          )
-
-          for variant_data in "${variants[@]}"; do
-            IFS=';' read -r variant suffix <<< "${variant_data}"
-
-            candidates=(*-${variant}-${commit_hash}/@(*|*-dbgsym).@(${suffix}))
-
-            for candidate in "${candidates[@]}"; do
-              mv "${candidate}" "${root_dir}"
-            done
-          done
-
-      - name: Generate Checksums 🪪
-        if: fromJSON(steps.check.outputs.validTag)
-        run: |
-          : Generate Checksums 🪪
-          if [[ "${RUNNER_DEBUG}" ]]; then set -x; fi
-          shopt -s extglob
-
-          echo "### Checksums" > ${{ github.workspace }}/CHECKSUMS.txt
-          for file in ${{ github.workspace }}/@(*.exe|*.deb|*.ddeb|*.pkg|*.tar.xz|*.zip); do
-            echo "    ${file##*/}: $(sha256sum "${file}" | cut -d " " -f 1)" >> ${{ github.workspace }}/CHECKSUMS.txt
-          done
-
-      - name: Create Release 🛫
-        if: fromJSON(steps.check.outputs.validTag)
-        id: create_release
-        uses: softprops/action-gh-release@9d7c94cfd0a1f3ed45544c887983e9fa900f0564
         with:
-          draft: true
+          path: downloaded-release-artifacts
+
+      - name: Collect Release Files & Checksums 🪪
+        if: fromJSON(steps.check.outputs.validTag)
+        run: |
+          mkdir -p release-files
+          find downloaded-release-artifacts -type f \( -name "*.exe" -o -name "*.zip" \) -exec cp {} release-files/ \;
+
+          {
+            echo "## OBS vMix Studio UI (${GITHUB_REF_NAME})"
+            echo ""
+            echo "Plugin antarmuka ala vMix untuk OBS Studio 33+ (Windows 64-bit) lengkap dengan tema **vMix Dark Studio**."
+            echo ""
+            echo "### Fitur Utama"
+            echo "- Panel transisi tengah menggantikan panel bawaan OBS (**Quick Play, Cut, Fade, Wipe, FTB, T-Bar vertikal, durasi 300ms/500ms/1s, Overlay 1–4, jam digital**)"
+            echo "- Grid kartu input live preview GPU (`obs_display`) responsif ukuran **S / M / L** dengan pencarian & filter"
+            echo "- Mode **Minimize ke Title** (`−` / `+`, `Min All`, `Max All`) dengan tumpuk vertikal otomatis dan klik kanan menu cepat"
+            echo "- **Drag & Drop** urutan kartu tersimpan otomatis + dock `vMix Inputs` tetap bisa digeser saat `Lock Docks` aktif"
+            echo "- **32 Hotkey Native OBS** (FTB, Cut, Fade, Wipe, Overlay 1–4, serta **Input 1–12 langsung ke Program** via Cut / Quick Play)"
+            echo ""
+            echo "### Cara Instalasi (Windows x64)"
+            echo "1. Tutup OBS Studio terlebih dahulu."
+            echo "2. Unduh dan jalankan **\`OBS-vMix-Studio-Setup-1.0.0-x64.exe\`** di bawah ini."
+            echo "3. Buka OBS Studio, lalu pilih tema **vMix Dark Studio** di **Settings → Appearance → Theme**."
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            for file in release-files/*; do
+              if [[ -f "${file}" ]]; then
+                echo "$(sha256sum "${file}" \vert{} cut -d " " -f 1)  ${file##*/}"
+              fi
+            done
+            echo '```'
+          } > RELEASE_NOTES.md
+
+      - name: Publish Release Assets 🛫
+        if: fromJSON(steps.check.outputs.validTag)
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
           prerelease: ${{ fromJSON(steps.check.outputs.prerelease) }}
-          tag_name: ${{ steps.check.outputs.version }}
-          name: ${{ needs.build-project.outputs.pluginName }} ${{ steps.check.outputs.version }}
-          body_path: ${{ github.workspace }}/CHECKSUMS.txt
+          tag_name: ${{ steps.check.outputs.tag }}
+          name: OBS vMix Studio UI ${{ steps.check.outputs.tag }}
+          body_path: RELEASE_NOTES.md
           files: |
-            ${{ github.workspace }}/*.exe
-            ${{ github.workspace }}/*.zip
-            ${{ github.workspace }}/*.pkg
-            ${{ github.workspace }}/*.deb
-            ${{ github.workspace }}/*.ddeb
-            ${{ github.workspace }}/*.tar.xz
+            release-files/*.exe
+            release-files/*.zip
